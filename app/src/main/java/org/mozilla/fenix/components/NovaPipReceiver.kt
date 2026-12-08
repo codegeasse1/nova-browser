@@ -7,6 +7,7 @@ package org.mozilla.fenix.components
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import mozilla.components.browser.state.selector.selectedTab
 import mozilla.components.concept.engine.mediasession.MediaSession
 import mozilla.components.feature.media.ext.findActiveMediaTab
 import org.mozilla.fenix.ext.components
