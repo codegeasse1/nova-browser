@@ -6,6 +6,7 @@ package mozilla.components.feature.media.fullscreen
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.os.Build
 import android.view.WindowManager
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -43,7 +44,7 @@ class MediaSessionFullscreenFeature(
             }.collect { state ->
                 // There should only be one fullscreen session.
                 if (state == null) {
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+                    applyOrientationSafely(ActivityInfo.SCREEN_ORIENTATION_USER)
                     activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     return@collect
                 }
@@ -58,20 +59,32 @@ class MediaSessionFullscreenFeature(
 
     @Suppress("SourceLockedOrientationActivity") // We deliberately want to lock the orientation here.
     private fun setOrientationForTabState(activeTabState: SessionState) {
+        if (activity.isInPictureInPictureMode) {
+            applyOrientationSafely(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+            return
+        }
+        val isBaklava = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
+        val isLargeScreen = activity.resources.configuration.smallestScreenWidthDp > 600
+        if (isBaklava && (isLargeScreen || activity.isInMultiWindowMode)) {
+            return
+        }
+
         when (activeTabState.mediaSessionState?.elementMetadata?.portrait) {
             true ->
-                activity.requestedOrientation =
-                    ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+                applyOrientationSafely(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT)
 
             false ->
-                if (activity.isInPictureInPictureMode) {
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                } else {
-                    activity.requestedOrientation =
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                }
+                applyOrientationSafely(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
 
-            null -> activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER
+            null -> applyOrientationSafely(ActivityInfo.SCREEN_ORIENTATION_USER)
+        }
+    }
+
+    private fun applyOrientationSafely(orientation: Int) {
+        try {
+            activity.requestedOrientation = orientation
+        } catch (_: IllegalStateException) {
+            // Some windowing modes / floating windows throw when locking orientation.
         }
     }
 

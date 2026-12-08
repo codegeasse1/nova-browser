@@ -4341,4 +4341,10 @@
     <string name="nova_passwords_export_success">Exported %1$d passwords.</string>
     <string name="nova_passwords_export_empty">No saved passwords to export.</string>
     <string name="nova_passwords_export_error">Could not export passwords.</string>
+    <string name="browser_menu_picture_in_picture">Picture-in-Picture</string>
+    <string name="browser_menu_picture_in_picture_hint">Pop out the playing video into a floating mini player.</string>
+    <string name="nova_pip_action_play">Play</string>
+    <string name="nova_pip_action_pause">Pause</string>
+    <string name="nova_ytdlp_downloading_title">Downloading video</string>
+    <string name="nova_ytdlp_downloading_text">Preparing download…</string>
 </resources>

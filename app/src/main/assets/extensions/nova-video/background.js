@@ -34,13 +34,17 @@ const NATIVE_APP = "novaVideoYtdlp";
 const YTDLP_SITES = [
   { host: /^(.+\.)?(youtube\.com|youtube-nocookie\.com)$/i, path: /^\/(watch|shorts\/|live\/|embed\/)/i },
   { host: /^youtu\.be$/i, path: /^\/.+/ },
-  { host: /^(.+\.)?vimeo\.com$/i, path: /^\/\d+/ },
+  { host: /^(.+\.)?vimeo\.com$/i, path: /^\/(\d+|channels\/.+\/\d+)/ },
   { host: /^(.+\.)?dailymotion\.com$/i, path: /^\/video\//i },
   { host: /^(.+\.)?facebook\.com$/i, path: /^\/(watch|reel|videos?)\//i },
   { host: /^fb\.watch$/i, path: /^\/.+/ },
   { host: /^(.+\.)?instagram\.com$/i, path: /^\/(reel|reels|p|tv)\//i },
   { host: /^(.+\.)?(twitter|x)\.com$/i, path: /\/status\//i },
   { host: /^(.+\.)?tiktok\.com$/i, path: /^\/(@|video\/)/i },
+  { host: /^(.+\.)?reddit\.com$/i, path: /^\/r\/[^/]+\/comments\//i },
+  { host: /^(.+\.)?twitch\.tv$/i, path: /^\/(videos\/|[^/]+\/clip\/)/i },
+  { host: /^(.+\.)?soundcloud\.com$/i, path: /^\/[^/]+\/[^/]+/i },
+  { host: /^(.+\.)?bilibili\.com$/i, path: /^\/video\//i },
 ];
 
 function isYtdlpPage(url) {
@@ -60,13 +64,17 @@ function isYtdlpPage(url) {
 function ytdlpLabel(url) {
   try {
     const host = new URL(url).hostname.replace(/^www\./, "").toLowerCase();
-    if (host.endsWith("youtube.com") || host === "youtu.be") return "YouTube";
+    if (host.endsWith("youtube.com") || host === "youtu.be" || host.endsWith("youtube-nocookie.com")) return "YouTube";
     if (host.endsWith("vimeo.com")) return "Vimeo";
     if (host.endsWith("dailymotion.com")) return "Dailymotion";
     if (host.endsWith("facebook.com") || host === "fb.watch") return "Facebook";
     if (host.endsWith("instagram.com")) return "Instagram";
     if (host === "x.com" || host.endsWith("twitter.com")) return "X";
     if (host.endsWith("tiktok.com")) return "TikTok";
+    if (host.endsWith("reddit.com")) return "Reddit";
+    if (host.endsWith("twitch.tv")) return "Twitch";
+    if (host.endsWith("soundcloud.com")) return "SoundCloud";
+    if (host.endsWith("bilibili.com")) return "Bilibili";
     return "Site";
   } catch (e) {
     return "Site";
@@ -678,12 +686,14 @@ function nativeWithTimeout(payload, ms) {
   });
 }
 
-async function callNativeYtdlp(message, tabId) {
+async function callNativeYtdlp(message, tabId, sender) {
   const action = message.action || "start";
   const payload = {
     action: action,
     url: message.url || "",
     audioOnly: !!message.audioOnly,
+    title: message.title || "",
+    private: !!(sender && sender.tab && sender.tab.incognito),
   };
   if (message.id) payload.id = message.id;
   if (!browser.runtime || typeof browser.runtime.sendNativeMessage !== "function") {
@@ -758,6 +768,12 @@ browser.runtime.onMessage.addListener(function (message, sender) {
         entries: collectEntries(tabId, message.pageUrl, message.pageTitle),
       });
     }
+    case "novaVideo:spaNavigate": {
+      if (tabId >= 0) {
+        clearTab(tabId);
+      }
+      return Promise.resolve({ ok: true });
+    }
     case "novaVideo:prefs": {
       return nativeWithTimeout({ action: "prefs" }, 6000).then(function (res) {
         if (res && res.ok) {
@@ -770,7 +786,17 @@ browser.runtime.onMessage.addListener(function (message, sender) {
       if ((message.action || "start") === "list") {
         return listNativeYtdlp();
       }
-      return callNativeYtdlp(message, tabId);
+      return callNativeYtdlp(message, tabId, sender);
+    }
+    case "novaVideo:directDownload": {
+      return nativeWithTimeout({
+        action: "directDownload",
+        url: message.url || "",
+        filename: message.filename || "",
+        contentType: message.contentType || "",
+        referrer: message.referrer || "",
+        private: !!(sender && sender.tab && sender.tab.incognito),
+      }, 6000);
     }
     case "novaVideo:resolveHls": {
       return resolveHls(message.url);
@@ -793,13 +819,20 @@ browser.runtime.onMessage.addListener(function (message, sender) {
     case "novaVideo:reportElements": {
       if (tabId >= 0) {
         const map = getElementMap(tabId);
+        const filtered = Array.isArray(message.elements)
+          ? message.elements.filter(function (el) {
+              return el && el.url && !String(el.url).startsWith("blob:");
+            }).slice(0, 40)
+          : [];
         const key = (sender.url || "") + "|" + (message.title || "");
-        map.set(key, {
-          pageUrl: sender.url || "",
-          title: message.title || "",
-          elements: Array.isArray(message.elements) ? message.elements.slice(0, 40) : [],
-          ts: Date.now(),
-        });
+        if (filtered.length) {
+          map.set(key, {
+            pageUrl: sender.url || "",
+            title: message.title || "",
+            elements: filtered,
+            ts: Date.now(),
+          });
+        }
       }
       return Promise.resolve({ ok: true });
     }

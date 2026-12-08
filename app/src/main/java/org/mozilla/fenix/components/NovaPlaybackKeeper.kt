@@ -8,9 +8,11 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import mozilla.components.browser.engine.gecko.GeckoEngineSession
+import mozilla.components.browser.engine.gecko.GeckoEngineView
 import mozilla.components.browser.state.store.BrowserStore
 import mozilla.components.concept.engine.mediasession.MediaSession
 import org.mozilla.fenix.ext.components
+import org.mozilla.geckoview.GeckoSession
 
 /**
  * Nova: keeps video/audio playing even when the page is not the one being shown.
@@ -53,10 +55,38 @@ object NovaPlaybackKeeper {
     fun start(context: Context) {
         if (started) return
         started = true
-        contextRef = context.applicationContext
+        val appCtx = context.applicationContext
+        contextRef = appCtx
         val h = Handler(Looper.getMainLooper())
         handler = h
+        GeckoEngineView.onSessionReleased = { releasedSession ->
+            onGeckoSessionReleased(appCtx, releasedSession)
+        }
         h.post(tick)
+    }
+
+    private fun onGeckoSessionReleased(context: Context, releasedSession: GeckoSession) {
+        try {
+            val store = context.components.core.store
+            val enabledHosts = NovaBackgroundSites.keepAliveHosts(context)
+            val matchingTab = store.state.tabs.firstOrNull {
+                (it.engineState.engineSession as? GeckoEngineSession)?.isSameGeckoSession(releasedSession) == true
+            } ?: return
+            val engineSession = matchingTab.engineState.engineSession as? GeckoEngineSession ?: return
+            val playing = matchingTab.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
+            val url = matchingTab.content.url
+            val hostEnabled = url.isNotBlank() && NovaBackgroundSites.hostOf(url) in enabledHosts
+            if (playing || hostEnabled) {
+                engineSession.keepVisibleInBackground()
+                handler?.post {
+                    try {
+                        engineSession.keepVisibleInBackground()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     /**

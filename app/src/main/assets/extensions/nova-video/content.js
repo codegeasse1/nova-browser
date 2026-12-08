@@ -79,6 +79,7 @@
       } catch (e) {
         /* keep as-is */
       }
+      if (abs.startsWith("blob:") || abs.startsWith("mediasource:")) continue;
       out.push({
         url: abs,
         tag: el.tagName.toLowerCase(),
@@ -591,15 +592,18 @@
    * the download button is put away. The entries are untouched, so it comes
    * straight back when fullscreen ends. Nova never touches the video itself.
    */
+  function isPageFullscreen() {
+    try {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    } catch (e) {
+      return false;
+    }
+  }
+
   function onFullscreenChange() {
     if (!host) return;
-    let el = null;
-    try {
-      el = document.fullscreenElement || document.webkitFullscreenElement || null;
-    } catch (e) {
-      el = null;
-    }
-    if (btnEl) btnEl.hidden = !!el || entries.length === 0 || prefs.downloader === false;
+    const el = isPageFullscreen();
+    if (btnEl) btnEl.hidden = el || entries.length === 0 || prefs.downloader === false;
     if (el && panelOpen) closePanel();
     if (!el) {
       positionButton();
@@ -610,7 +614,7 @@
   function checkVisibility() {
     if (!host || !btnEl) return;
     keepAlive();
-    const wanted = prefs.downloader !== false && entries.length > 0;
+    const wanted = prefs.downloader !== false && entries.length > 0 && !isPageFullscreen();
     if (!wanted) {
       if (!btnEl.hidden) {
         btnEl.hidden = true;
@@ -1069,13 +1073,27 @@
   }
 
   async function downloadDirect(entry) {
+    const ext = entry.kind === "audio" ? "m4a" : "mp4";
+    const filename = guessName(entry, ext);
+    if (entry.url && (entry.url.startsWith("http://") || entry.url.startsWith("https://"))) {
+      setStatus(entry.url, "Sending to downloads\u2026");
+      const nativeRes = await send("novaVideo:directDownload", {
+        url: entry.url,
+        filename: filename,
+        contentType: entry.contentType || "",
+        referrer: location.href,
+      });
+      if (nativeRes && nativeRes.ok) {
+        toast("Download started: " + filename);
+        return;
+      }
+    }
     setStatus(entry.url, "Fetching file\u2026");
     const bytes = await fetchBytes(entry.url);
-    const ext = entry.kind === "audio" ? "m4a" : "mp4";
     const blob = new Blob([bytes], {
       type: entry.contentType || (entry.kind === "audio" ? "audio/mpeg" : "video/mp4"),
     });
-    saveBlob(blob, guessName(entry, ext));
+    saveBlob(blob, filename);
   }
 
   async function downloadHls(entry, targetUrl) {
@@ -1320,6 +1338,7 @@
       let added = false;
       for (const nativeJob of res.jobs) {
         if (!nativeJob || !nativeJob.id || !nativeJob.url) continue;
+        if (nativeJob.state !== "running" && nativeJob.state !== "starting") continue;
         const existing = ytdlpJobs.get(nativeJob.url);
         if (existing) {
           if (!existing.id) bindNativeJob(existing, nativeJob);
@@ -1373,7 +1392,12 @@
     setStatus(entry.url, job.message);
     startPump();
 
-    const res = await sendYtDlp({ action: "start", url: entry.url, audioOnly: !!audioOnly });
+    const res = await sendYtDlp({
+      action: "start",
+      url: entry.url,
+      audioOnly: !!audioOnly,
+      title: entry.title || document.title || "",
+    });
     if (res && res.ok && res.id) {
       bindNativeJob(job, res);
       return;
@@ -1475,9 +1499,27 @@
 
   /* -------------------------- entry polling ----------------------- */
 
+  let lastHref = location.href;
+
+  function onPossibleSpaNavigation() {
+    if (!IS_TOP || contextDead) return;
+    if (location.href === lastHref) return;
+    lastHref = location.href;
+    entries = [];
+    if (btnEl) btnEl.hidden = true;
+    closePanel();
+    send("novaVideo:spaNavigate", {}).then(function () {
+      refreshEntries(true);
+    });
+  }
+
   function refreshEntries(force) {
     if (!host || contextDead) return;
     heartbeat();
+    if (IS_TOP && location.href !== lastHref) {
+      onPossibleSpaNavigation();
+      return;
+    }
     send("novaVideo:get", { pageUrl: location.href, pageTitle: document.title || "" }).then(function (res) {
       if (!host) return;
       const next = (res && res.ok && Array.isArray(res.entries)) ? res.entries : [];
@@ -1509,6 +1551,11 @@
     window.addEventListener("focus", function () {
       fetchPrefs();
     });
+    window.addEventListener("popstate", onPossibleSpaNavigation);
+    window.addEventListener("yt-navigate-finish", onPossibleSpaNavigation);
+    document.addEventListener("play", function () {
+      if (btnEl && !btnEl.hidden && !isPageFullscreen()) showButton();
+    }, true);
   }
 
   /*

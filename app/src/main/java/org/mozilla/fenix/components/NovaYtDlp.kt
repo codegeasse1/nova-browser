@@ -22,10 +22,13 @@ import androidx.core.app.NotificationManagerCompat
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import mozilla.components.browser.state.action.DownloadAction
+import mozilla.components.browser.state.state.content.DownloadState
 import mozilla.components.concept.engine.EngineSession
 import mozilla.components.concept.engine.webextension.MessageHandler
 import mozilla.components.concept.engine.webextension.WebExtension
 import org.json.JSONObject
+import org.mozilla.fenix.ext.components
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -39,25 +42,22 @@ import java.util.concurrent.atomic.AtomicInteger
  * The extension alone can only download what the page exposes as a plain media
  * file or a HLS/DASH manifest. This bridge gives it a second path: the page URL
  * is handed to a bundled `yt-dlp` (via the youtubedl-android library), which
- * extracts the media itself. That is what makes YouTube - and other sites that
- * hide their streams behind a player - downloadable.
- *
- * The extension talks to us with `browser.runtime.sendNativeMessage("novaVideoYtdlp", ...)`.
- * Messages are handled synchronously (GeckoView's [MessageHandler.onMessage] is
- * not suspend), so a download is started in the background and the extension
- * polls `action: "status"` for progress.
+ * extracts the media itself, runs inside [NovaYtDlpService], and mirrors live
+ * progress and completion into Fenix's Downloads list.
  */
 object NovaYtDlp {
 
     /** Name the extension uses in `runtime.sendNativeMessage` / `connectNative`. */
     const val NATIVE_APP = "novaVideoYtdlp"
 
+    private const val STORE_ID_PREFIX = "nova-ytdlp-"
     private const val CHANNEL_ID = "nova_downloads"
     private const val CHANNEL_NAME = "Downloads"
     private const val PREFERENCES_NAME = "NovaVideoDownloader"
     private const val KEY_LAST_UPDATE = "novaYtDlpLastUpdate"
     private const val UPDATE_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
     private const val JOB_TTL_MS = 10L * 60L * 1000L
+    private const val MAX_CONCURRENT_DOWNLOADS = 3
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -65,11 +65,16 @@ object NovaYtDlp {
     private val sizeSpeed = Regex("""of\s+~?\s*([\d.]+\s*[KMGT]?i?B)(?:\s+at\s+([^\s]+/s))?""")
     private val etaPattern = Regex("""ETA\s+(\d+(?::\d+)+|\d+)""")
 
-    private val worker = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "nova-ytdlp")
+    private val initExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "nova-ytdlp-init")
     }
+    private val downloadExecutor = Executors.newFixedThreadPool(MAX_CONCURRENT_DOWNLOADS) { runnable ->
+        Thread(runnable, "nova-ytdlp-dl")
+    }
+    private val initLock = Any()
     private val jobs = ConcurrentHashMap<String, DownloadJob>()
     private val notificationIds = AtomicInteger(4200)
+    private val activeCount = AtomicInteger(0)
     private val registered = AtomicBoolean(false)
 
     @Volatile
@@ -81,15 +86,25 @@ object NovaYtDlp {
     @Volatile
     private var lastError: String? = null
 
-    private class DownloadJob(val id: String, val url: String, val notificationId: Int) {
+    private class DownloadJob(
+        val id: String,
+        val storeId: String,
+        val url: String,
+        val displayTitle: String,
+        val isPrivate: Boolean,
+        val notificationId: Int,
+    ) {
         @Volatile var state: String = "running"
         @Volatile var progress: Float = 0f
         @Volatile var message: String = ""
         @Volatile var filename: String = ""
+        @Volatile var contentType: String = "video/mp4"
+        @Volatile var totalBytes: Long = 0L
         @Volatile var error: String? = null
         @Volatile var processId: String? = null
         @Volatile var canceled: Boolean = false
         @Volatile var lastNotify: Long = 0L
+        @Volatile var lastStoreSync: Long = 0L
     }
 
     /**
@@ -99,18 +114,15 @@ object NovaYtDlp {
      */
     fun init(context: Context) {
         appContext = context.applicationContext
-        worker.execute { initialize() }
+        initExecutor.execute {
+            ensureInitialized(context.applicationContext)
+            Thread { maybeUpdate(context.applicationContext) }.start()
+        }
     }
 
     /**
      * Hooks the bridge up to the installed extension. Idempotent - the engine
      * only allows one handler per name, and install is re-run on every launch.
-     *
-     * `setMessageDelegate` has to run on the UI thread and the engine may still
-     * be warming up while the install callback fires. If registration silently
-     * failed, the extension's `runtime.sendNativeMessage` promise would never
-     * settle (the engine just queues messages for a name with no delegate), so
-     * retry on the main thread instead of giving up on the first failure.
      */
     fun registerHandler(extension: WebExtension) {
         if (!registered.compareAndSet(false, true)) return
@@ -134,20 +146,23 @@ object NovaYtDlp {
         }
     }
 
-    private fun initialize() {
-        val ctx = appContext ?: return
-        if (ready) return
-        try {
-            YoutubeDL.getInstance().init(ctx)
-            FFmpeg.getInstance().init(ctx)
-            ready = true
-            lastError = null
-            NovaDebugLog.log(ctx, "Nova yt-dlp ready (${YoutubeDL.versionName(ctx) ?: "unknown"})")
-        } catch (e: Throwable) {
-            lastError = e.message ?: e.toString()
-            NovaDebugLog.log(ctx, "Nova yt-dlp init failed: $lastError")
+    private fun ensureInitialized(ctx: Context): Boolean {
+        if (ready) return true
+        synchronized(initLock) {
+            if (ready) return true
+            return try {
+                YoutubeDL.getInstance().init(ctx)
+                FFmpeg.getInstance().init(ctx)
+                ready = true
+                lastError = null
+                NovaDebugLog.log(ctx, "Nova yt-dlp ready (${YoutubeDL.versionName(ctx) ?: "unknown"})")
+                true
+            } catch (e: Throwable) {
+                lastError = e.message ?: e.toString()
+                NovaDebugLog.log(ctx, "Nova yt-dlp init failed: $lastError")
+                false
+            }
         }
-        Thread { maybeUpdate(ctx) }.start()
     }
 
     /*
@@ -156,6 +171,7 @@ object NovaYtDlp {
      */
     private fun maybeUpdate(ctx: Context) {
         try {
+            if (!ensureInitialized(ctx)) return
             val prefs = ctx.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
             val last = prefs.getLong(KEY_LAST_UPDATE, 0L)
             if (System.currentTimeMillis() - last < UPDATE_INTERVAL_MS) return
@@ -178,6 +194,7 @@ object NovaYtDlp {
                     "status" -> status(json)
                     "cancel" -> cancel(json)
                     "list" -> list()
+                    "directDownload" -> directDownload(json)
                     else -> error("Unknown action")
                 }
             } catch (e: Throwable) {
@@ -205,12 +222,6 @@ object NovaYtDlp {
         return out
     }
 
-    /**
-     * The Nova video downloader switch, so the extension can adapt at runtime
-     * without the page being reloaded (`downloader` hides the download button).
-     * Read locally (no disk first-load cost after boot) and always answers, so
-     * the content script never has to wait on a timeout.
-     */
     private fun prefs(): JSONObject {
         val ctx = appContext
         val out = JSONObject().put("ok", true)
@@ -218,16 +229,77 @@ object NovaYtDlp {
         return out
     }
 
+    private fun sanitizeBaseTitle(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("""[\\/:*?"<>|\r\n\t]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .take(80)
+        return cleaned.ifEmpty { "video" }
+    }
+
+    private fun directDownload(json: JSONObject): JSONObject {
+        val url = json.optString("url").trim()
+        if (url.isEmpty() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            return error("Unsupported direct URL")
+        }
+        val ctx = appContext ?: return error("Not ready")
+        val filename = json.optString("filename").trim().ifEmpty { "video.mp4" }
+        val contentType = json.optString("contentType").trim().ifEmpty { mimeOf(filename) }
+        val referrer = json.optString("referrer").trim().ifEmpty { null }
+        val isPrivate = json.optBoolean("private", false)
+
+        val download = DownloadState(
+            url = url,
+            fileName = filename,
+            contentType = contentType,
+            status = DownloadState.Status.INITIATED,
+            referrerUrl = referrer,
+            skipConfirmation = true,
+            private = isPrivate,
+        )
+        mainHandler.post {
+            try {
+                ctx.components.core.store.dispatch(DownloadAction.AddDownloadAction(download))
+            } catch (_: Throwable) {
+            }
+        }
+        return JSONObject().put("ok", true).put("id", download.id)
+    }
+
     private fun start(json: JSONObject): JSONObject {
         val url = json.optString("url").trim()
         if (url.isEmpty()) return error("Missing url")
         val ctx = appContext ?: return error("Not ready")
         val audioOnly = json.optBoolean("audioOnly", false)
+        val rawTitle = json.optString("title", "").trim()
+        val isPrivate = json.optBoolean("private", false)
+
         val id = UUID.randomUUID().toString()
-        val job = DownloadJob(id, url, notificationIds.incrementAndGet())
-        job.message = "Starting\u2026"
+        val storeId = STORE_ID_PREFIX + id
+        val ext = if (audioOnly) "mp3" else "mp4"
+        val initialFileName = "${sanitizeBaseTitle(rawTitle)}.$ext"
+        val job = DownloadJob(
+            id = id,
+            storeId = storeId,
+            url = url,
+            displayTitle = rawTitle.ifEmpty { initialFileName },
+            isPrivate = isPrivate,
+            notificationId = notificationIds.incrementAndGet(),
+        ).apply {
+            filename = initialFileName
+            contentType = if (audioOnly) "audio/mpeg" else "video/mp4"
+            message = "Starting\u2026"
+        }
         jobs[id] = job
-        worker.execute { runJob(ctx, id, job, url, audioOnly) }
+        activeCount.incrementAndGet()
+
+        // Immediately surface the download in foreground notification + Fenix Downloads UI.
+        NovaYtDlpService.startOrUpdate(ctx, "Starting download\u2026", job.displayTitle, -1)
+        post(ctx, job, builder(ctx, job, "Starting download\u2026", ongoing = true).build())
+        dispatchAddDownload(ctx, job)
+
+        downloadExecutor.execute { runJob(ctx, id, job, url, audioOnly) }
         return JSONObject().put("ok", true).put("id", id)
     }
 
@@ -246,22 +318,32 @@ object NovaYtDlp {
 
     private fun cancel(json: JSONObject): JSONObject {
         val job = jobs[json.optString("id")] ?: return error("Unknown job")
+        cancelJob(job)
+        return JSONObject().put("ok", true)
+    }
+
+    /** Called from Fenix's Downloads screen when the user cancels a `nova-ytdlp-*` entry. */
+    fun cancelByDownloadId(downloadId: String) {
+        val id = downloadId.removePrefix(STORE_ID_PREFIX)
+        val job = jobs[id] ?: return
+        cancelJob(job)
+        appContext?.let { dispatchUpdateDownload(it, job, DownloadState.Status.CANCELLED) }
+    }
+
+    private fun cancelJob(job: DownloadJob) {
         job.canceled = true
         job.message = "Cancelling\u2026"
         job.processId?.let {
             try {
                 YoutubeDL.getInstance().destroyProcessById(it)
-            } catch (e: Throwable) {
-                /* the process may already be gone */
+            } catch (_: Throwable) {
             }
         }
-        return JSONObject().put("ok", true)
     }
 
     /**
      * Every job the bridge currently knows about. The extension uses this to
-     * re-attach to downloads after its UI was closed/reopened (the WebExtension
-     * context can be torn down while a native download keeps running).
+     * re-attach to downloads after its UI was closed/reopened.
      */
     private fun list(): JSONObject {
         val array = org.json.JSONArray()
@@ -279,15 +361,25 @@ object NovaYtDlp {
         return JSONObject().put("ok", true).put("jobs", array)
     }
 
-    /** Drops a finished job after a grace period so `status`/`list` stay bounded. */
     private fun scheduleCleanup(job: DownloadJob) {
         mainHandler.postDelayed({ jobs.remove(job.id) }, JOB_TTL_MS)
     }
 
+    private fun onJobFinished(ctx: Context) {
+        if (activeCount.decrementAndGet() <= 0) {
+            activeCount.set(0)
+            NovaYtDlpService.stop(ctx)
+        }
+    }
+
     private fun runJob(ctx: Context, id: String, job: DownloadJob, url: String, audioOnly: Boolean) {
-        if (!ready) {
+        if (!ensureInitialized(ctx)) {
             job.state = "error"
-            job.error = lastError ?: "The downloader is still starting up. Please try again in a moment."
+            job.error = lastError ?: "The downloader could not initialize."
+            job.message = job.error ?: "Download failed"
+            cancelNotification(ctx, job)
+            dispatchUpdateDownload(ctx, job, DownloadState.Status.FAILED)
+            onJobFinished(ctx)
             scheduleCleanup(job)
             return
         }
@@ -309,12 +401,6 @@ object NovaYtDlp {
                 request.addOption("--audio-format", "mp3")
                 request.addOption("--audio-quality", "0")
             } else {
-                /* Prefer H.264 + AAC inside an MP4 container. Android's own
-                 * gallery/player (MediaExtractor) can't decode VP9/AV1-with-Opus
-                 * MP4s, which is why those files look "broken"/audio-only there
-                 * while VLC and MX Player (which bundle their own codecs) play
-                 * them fine. The fallback chain still finds *something* for
-                 * sites that only offer other codecs. */
                 request.addOption(
                     "-f",
                     "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a]/b[ext=mp4]/b",
@@ -333,10 +419,12 @@ object NovaYtDlp {
                     progress < 0f -> 0f
                     progress > 1f -> progress / 100f
                     else -> progress
-                }
+                }.coerceIn(0f, 1f)
                 job.progress = ratio
+                parseTotalBytes(line)?.let { if (it > job.totalBytes) job.totalBytes = it }
                 job.message = describeProgress(ratio, eta, line) ?: job.message
                 publishProgress(ctx, job, job.message)
+                throttledStoreUpdate(ctx, job, DownloadState.Status.DOWNLOADING)
             }
             job.processId = null
 
@@ -344,7 +432,9 @@ object NovaYtDlp {
                 job.state = "canceled"
                 job.message = "Canceled"
                 cancelNotification(ctx, job)
+                dispatchUpdateDownload(ctx, job, DownloadState.Status.CANCELLED)
                 cleanup(outDir)
+                onJobFinished(ctx)
                 scheduleCleanup(job)
                 return
             }
@@ -356,24 +446,32 @@ object NovaYtDlp {
                 job.state = "error"
                 job.error = "The download finished but produced no file."
                 cancelNotification(ctx, job)
+                dispatchUpdateDownload(ctx, job, DownloadState.Status.FAILED)
                 cleanup(outDir)
+                onJobFinished(ctx)
                 scheduleCleanup(job)
                 return
             }
 
             job.filename = produced.name
+            job.totalBytes = produced.length()
+            job.contentType = mimeOf(produced.name)
             job.progress = 1f
             job.message = "Saving\u2026"
             publishProgress(ctx, job, "Saving\u2026")
-            val saved = publish(ctx, produced)
-            job.state = "done"
-            job.message = if (saved) {
-                "Saved to Downloads/" + produced.name
+
+            val savedName = publish(ctx, produced)
+            if (savedName != null) {
+                job.filename = savedName
+                job.message = "Saved to Downloads/$savedName"
             } else {
-                "Saved to app storage: " + produced.name
+                job.message = "Saved to app storage: ${produced.name}"
             }
+            job.state = "done"
             finishNotification(ctx, job)
+            dispatchUpdateDownload(ctx, job, DownloadState.Status.COMPLETED)
             cleanup(outDir)
+            onJobFinished(ctx)
             scheduleCleanup(job)
         } catch (e: Throwable) {
             job.processId = null
@@ -381,26 +479,98 @@ object NovaYtDlp {
                 job.state = "canceled"
                 job.message = "Canceled"
                 cancelNotification(ctx, job)
+                dispatchUpdateDownload(ctx, job, DownloadState.Status.CANCELLED)
             } else {
                 job.state = "error"
                 job.error = friendly(e)
+                job.message = job.error ?: "Download failed"
+                cancelNotification(ctx, job)
+                dispatchUpdateDownload(ctx, job, DownloadState.Status.FAILED)
                 NovaDebugLog.log(ctx, "Nova yt-dlp download failed: ${e.message}")
             }
             cleanup(outDir)
+            onJobFinished(ctx)
             scheduleCleanup(job)
         }
     }
 
-    /**
-     * Turns a yt-dlp progress line into a human message.
-     */
+    /* ------------------------- BrowserStore sync ---------------------------- */
+
+    private fun buildDownloadState(job: DownloadJob, status: DownloadState.Status): DownloadState {
+        val total = job.totalBytes.takeIf { it > 0L } ?: 100L
+        val copied = when (status) {
+            DownloadState.Status.COMPLETED -> job.totalBytes.takeIf { it > 0L } ?: total
+            else -> if (job.totalBytes > 0L) {
+                (job.progress * job.totalBytes).toLong().coerceIn(0L, job.totalBytes)
+            } else {
+                (job.progress * 100f).toLong().coerceIn(0L, 100L)
+            }
+        }
+        return DownloadState(
+            id = job.storeId,
+            url = job.url,
+            fileName = job.filename.ifEmpty { job.displayTitle },
+            contentType = job.contentType,
+            contentLength = total,
+            currentBytesCopied = copied,
+            status = status,
+            directoryPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).path,
+            skipConfirmation = true,
+            private = job.isPrivate,
+            notificationId = job.notificationId,
+        )
+    }
+
+    private fun dispatchAddDownload(ctx: Context, job: DownloadJob) {
+        val state = buildDownloadState(job, DownloadState.Status.DOWNLOADING)
+        mainHandler.post {
+            try {
+                ctx.components.core.store.dispatch(DownloadAction.AddDownloadAction(state))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun dispatchUpdateDownload(ctx: Context, job: DownloadJob, status: DownloadState.Status) {
+        val state = buildDownloadState(job, status)
+        mainHandler.post {
+            try {
+                ctx.components.core.store.dispatch(DownloadAction.UpdateDownloadAction(state))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun throttledStoreUpdate(ctx: Context, job: DownloadJob, status: DownloadState.Status) {
+        val now = System.currentTimeMillis()
+        if (now - job.lastStoreSync < 800L) return
+        job.lastStoreSync = now
+        dispatchUpdateDownload(ctx, job, status)
+    }
+
+    private fun parseTotalBytes(line: String): Long? {
+        val raw = sizeSpeed.find(line)?.groupValues?.getOrNull(1)?.trim() ?: return null
+        val match = Regex("""^([\d.]+)\s*([KMGT]?)(i?B)$""", RegexOption.IGNORE_CASE).find(raw) ?: return null
+        val num = match.groupValues[1].toDoubleOrNull() ?: return null
+        val unit = match.groupValues[2].uppercase()
+        val factor = when (unit) {
+            "K" -> 1024.0
+            "M" -> 1024.0 * 1024.0
+            "G" -> 1024.0 * 1024.0 * 1024.0
+            "T" -> 1024.0 * 1024.0 * 1024.0 * 1024.0
+            else -> 1.0
+        }
+        return (num * factor).toLong()
+    }
+
+    /* --------------------------- progress text ------------------------------ */
+
     private fun describeProgress(ratio: Float, eta: Long, line: String): String? {
         val trimmed = line.trim()
         if (trimmed.isEmpty()) {
             return if (ratio > 0f) "Downloading ${(ratio * 100).toInt()}%" else null
         }
         if (ratio <= 0f && !trimmed.startsWith("[download]")) {
-            /* Post-processing / merge / extract-audio / remux lines. */
             val tag = trimmed.substringAfter('[', "").substringBefore(']')
             return when {
                 tag.startsWith("Merger") -> "Merging video and audio\u2026"
@@ -451,12 +621,11 @@ object NovaYtDlp {
     private fun cleanup(dir: File) {
         try {
             dir.walkBottomUp().forEach { it.delete() }
-        } catch (e: Throwable) {
-            /* best effort */
+        } catch (_: Throwable) {
         }
     }
 
-    private fun publish(ctx: Context, file: File): Boolean {
+    private fun publish(ctx: Context, file: File): String? {
         val name = file.name
         val mime = mimeOf(name)
         return try {
@@ -467,12 +636,12 @@ object NovaYtDlp {
             }
         } catch (e: Throwable) {
             NovaDebugLog.log(ctx, "Nova yt-dlp publish failed: ${e.message}")
-            false
+            null
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun publishQ(ctx: Context, file: File, name: String, mime: String): Boolean {
+    private fun publishQ(ctx: Context, file: File, name: String, mime: String): String? {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -480,28 +649,44 @@ object NovaYtDlp {
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val resolver = ctx.contentResolver
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
-        val stream = resolver.openOutputStream(uri) ?: return false
-        stream.use { output ->
-            file.inputStream().use { input -> input.copyTo(output) }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+        try {
+            val stream = resolver.openOutputStream(uri) ?: run {
+                resolver.delete(uri, null, null)
+                return null
+            }
+            stream.use { output ->
+                file.inputStream().use { input -> input.copyTo(output) }
+            }
+            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    if (idx >= 0) return c.getString(idx) ?: name
+                }
+            }
+            return name
+        } catch (e: Throwable) {
+            try {
+                resolver.delete(uri, null, null)
+            } catch (_: Throwable) {
+            }
+            throw e
         }
-        val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-        resolver.update(uri, done, null, null)
-        return true
     }
 
     @Suppress("DEPRECATION")
-    private fun publishLegacy(ctx: Context, file: File, name: String, mime: String): Boolean {
+    private fun publishLegacy(ctx: Context, file: File, name: String, mime: String): String? {
         val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        if (!downloads.exists() && !downloads.mkdirs()) return false
+        if (!downloads.exists() && !downloads.mkdirs()) return null
         val dest = File(downloads, name)
         file.copyTo(dest, overwrite = true)
         try {
             MediaScannerConnection.scanFile(ctx, arrayOf(dest.absolutePath), arrayOf(mime), null)
-        } catch (e: Throwable) {
-            /* not fatal - the file is on disk either way */
+        } catch (_: Throwable) {
         }
-        return true
+        return dest.name
     }
 
     private fun mimeOf(name: String): String =
@@ -551,8 +736,7 @@ object NovaYtDlp {
         try {
             ensureChannel(ctx)
             NotificationManagerCompat.from(ctx).notify(job.notificationId, notification)
-        } catch (e: Throwable) {
-            /* notifications are optional */
+        } catch (_: Throwable) {
         }
     }
 
@@ -560,6 +744,8 @@ object NovaYtDlp {
         val now = System.currentTimeMillis()
         if (now - job.lastNotify < 500L) return
         job.lastNotify = now
+        val pct = if (job.progress > 0f) (job.progress * 100).toInt() else -1
+        NovaYtDlpService.startOrUpdate(ctx, title, job.filename.ifEmpty { job.displayTitle }, pct)
         post(ctx, job, builder(ctx, job, title, true).build())
     }
 
@@ -577,8 +763,7 @@ object NovaYtDlp {
     private fun cancelNotification(ctx: Context, job: DownloadJob) {
         try {
             NotificationManagerCompat.from(ctx).cancel(job.notificationId)
-        } catch (e: Throwable) {
-            /* nothing to do */
+        } catch (_: Throwable) {
         }
     }
 }

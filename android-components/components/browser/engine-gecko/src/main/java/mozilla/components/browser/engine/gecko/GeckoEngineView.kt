@@ -46,9 +46,12 @@ class GeckoEngineView @JvmOverloads constructor(
                 // attaching, then re-set the session so the display is
                 // re-acquired here instead of crashing the app.
                 try {
-                    val s = releaseSession()
+                    val s = releaseSession() ?: currentSession?.geckoSession
                     if (s != null) {
-                        super.onAttachedToWindow()
+                        forceReleaseSessionDisplay(s)
+                    }
+                    super.onAttachedToWindow()
+                    if (s != null) {
                         setSession(s)
                         attachSelectionActionDelegate(s)
                         verticalScrollListener.observe(s)
@@ -62,7 +65,10 @@ class GeckoEngineView @JvmOverloads constructor(
         override fun onDetachedFromWindow() {
             // We are releasing the session before GeckoView gets detached from the window. Otherwise
             // GeckoView will close the session automatically and we do not want that.
-            releaseSession()
+            val released = releaseSession()
+            if (released != null) {
+                onSessionReleased?.invoke(released)
+            }
 
             super.onDetachedFromWindow()
         }
@@ -144,6 +150,7 @@ class GeckoEngineView @JvmOverloads constructor(
                 // automatically.
                 detachSelectionActionDelegate(it)
                 geckoView.releaseSession()
+                onSessionReleased?.invoke(it)
             }
 
             try {
@@ -170,7 +177,10 @@ class GeckoEngineView @JvmOverloads constructor(
 
     private fun forceReleaseSessionDisplay(session: GeckoSession) {
         try {
-            val field = GeckoSession::class.java.getDeclaredField("mDisplay")
+            val displayClass = org.mozilla.geckoview.GeckoDisplay::class.java
+            val field = runCatching { GeckoSession::class.java.getDeclaredField("mDisplay") }.getOrNull()
+                ?: GeckoSession::class.java.declaredFields.firstOrNull { displayClass.isAssignableFrom(it.type) }
+                ?: return
             field.isAccessible = true
             val display = field.get(session) as? org.mozilla.geckoview.GeckoDisplay ?: return
             session.releaseDisplay(display)
@@ -201,7 +211,10 @@ class GeckoEngineView @JvmOverloads constructor(
 
         currentSession = null
 
-        geckoView.releaseSession()
+        val released = geckoView.releaseSession()
+        if (released != null) {
+            onSessionReleased?.invoke(released)
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -267,5 +280,12 @@ class GeckoEngineView @JvmOverloads constructor(
 
     companion object {
         internal const val DARK_COVER = 0xFF2A2A2E.toInt()
+
+        /**
+         * Nova: notified right after a [GeckoSession] is released from a [GeckoView], so
+         * playing or keep-alive tabs can be re-activated immediately without a visibility-drop gap.
+         */
+        @Volatile
+        var onSessionReleased: ((GeckoSession) -> Unit)? = null
     }
 }

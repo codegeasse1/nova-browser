@@ -63,7 +63,10 @@ open class FullScreenFeature(
             fullScreenChanged(observation.inFullScreen)
         }
 
-        if (observation.layoutInDisplayCutoutMode != previousObservation.layoutInDisplayCutoutMode) {
+        val shouldUpdateViewportFit =
+            observation.layoutInDisplayCutoutMode != previousObservation.layoutInDisplayCutoutMode &&
+                (!observation.inFullScreen || observation.layoutInDisplayCutoutMode != 0)
+        if (shouldUpdateViewportFit) {
             viewportFitChanged(observation.layoutInDisplayCutoutMode)
         }
     }

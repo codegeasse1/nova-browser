@@ -627,6 +627,12 @@ class GeckoEngineSession(
     }
 
     /**
+     * Nova: checks whether [other] is the underlying [GeckoSession] owned by this engine session.
+     */
+    fun isSameGeckoSession(other: org.mozilla.geckoview.GeckoSession): Boolean =
+        ::geckoSession.isInitialized && geckoSession === other
+
+    /**
      * See [EngineSession.updateSessionPriority].
      */
     override fun updateSessionPriority(priority: SessionPriority) {

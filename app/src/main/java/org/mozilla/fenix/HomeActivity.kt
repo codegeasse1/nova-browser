@@ -706,6 +706,19 @@ open class HomeActivity : LocaleAwareAppCompatActivity(), NavHostActivity, Crash
         }
     }
 
+    /**
+     * Nova: triggers video-only Picture-in-Picture on the currently visible browser fragment.
+     */
+    fun enterNovaVideoPip(): Boolean {
+        val fragment = supportFragmentManager.primaryNavigationFragment
+            ?.childFragmentManager
+            ?.fragments
+            ?.firstOrNull { it is org.mozilla.fenix.browser.BaseBrowserFragment && it.isVisible }
+            as? org.mozilla.fenix.browser.BaseBrowserFragment
+            ?: return false
+        return fragment.enterNovaVideoPip()
+    }
+
     private fun startupTelemetryOnCreateCalled(safeIntent: SafeIntent) {
         // We intentionally only record this in HomeActivity and not ExternalBrowserActivity (e.g.
         // PWAs) so we don't include more unpredictable code paths in the results.

@@ -150,6 +150,8 @@ fun MainMenu(
     onNovaViewSource: () -> Unit = {},
     novaVideoDownloaderEnabled: Boolean = true,
     onNovaVideoDownloaderToggle: () -> Unit = {},
+    novaPipVisible: Boolean = false,
+    onNovaPictureInPictureClick: () -> Unit = {},
     canGoBack: Boolean,
     canGoForward: Boolean,
     scrollState: ScrollState,
@@ -362,6 +364,15 @@ fun MainMenu(
                         )
                     },
                 )
+
+                if (novaPipVisible) {
+                    MenuItem(
+                        label = stringResource(id = R.string.browser_menu_picture_in_picture),
+                        description = stringResource(id = R.string.browser_menu_picture_in_picture_hint),
+                        beforeIconPainter = painterResource(id = R.drawable.nova_ic_picture_in_picture),
+                        onClick = onNovaPictureInPictureClick,
+                    )
+                }
 
                 MenuItem(
                     label = stringResource(id = R.string.browser_menu_view_page_source),

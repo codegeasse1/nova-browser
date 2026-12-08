@@ -7,6 +7,7 @@ package org.mozilla.fenix.downloads.listscreen.middleware
 import mozilla.components.feature.downloads.AbstractFetchDownloadService
 import mozilla.components.lib.state.Middleware
 import mozilla.components.lib.state.Store
+import org.mozilla.fenix.components.NovaYtDlp
 import org.mozilla.fenix.downloads.listscreen.store.DownloadUIAction
 import org.mozilla.fenix.downloads.listscreen.store.DownloadUIState
 
@@ -37,7 +38,11 @@ class DownloadsServiceCommunicationMiddleware(
             }
 
             is DownloadUIAction.CancelDownload -> {
-                broadcastSender.sendBroadcast(action.downloadId, AbstractFetchDownloadService.ACTION_CANCEL)
+                if (action.downloadId.startsWith("nova-ytdlp-")) {
+                    NovaYtDlp.cancelByDownloadId(action.downloadId)
+                } else {
+                    broadcastSender.sendBroadcast(action.downloadId, AbstractFetchDownloadService.ACTION_CANCEL)
+                }
             }
 
             is DownloadUIAction.RetryDownload -> {

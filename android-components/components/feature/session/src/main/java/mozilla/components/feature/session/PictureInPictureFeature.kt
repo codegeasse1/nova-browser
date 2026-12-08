@@ -29,6 +29,8 @@ class PictureInPictureFeature(
     private val activity: Activity,
     private val crashReporting: CrashReporting? = null,
     private val tabId: String? = null,
+    private val paramsProvider: () -> PictureInPictureParams = { PictureInPictureParams.Builder().build() },
+    private val onBeforeEnterPip: () -> Unit = {},
 ) {
     internal val logger = Logger("PictureInPictureFeature")
 
@@ -63,8 +65,10 @@ class PictureInPictureFeature(
         else -> enterPipModeForO()
     }
 
-    private fun enterPipModeForO() =
-        activity.enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+    private fun enterPipModeForO(): Boolean {
+        onBeforeEnterPip()
+        return activity.enterPictureInPictureMode(paramsProvider())
+    }
 
     /**
      * Should be called when the system informs you of changes to and from picture-in-picture mode.

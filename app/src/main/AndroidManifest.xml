@@ -904,6 +904,13 @@
         <service
             android:name="org.mozilla.fenix.components.NovaUpdateActionService"
             android:exported="false" />
+        <service
+            android:name="org.mozilla.fenix.components.NovaYtDlpService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <receiver
+            android:name="org.mozilla.fenix.components.NovaPipReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

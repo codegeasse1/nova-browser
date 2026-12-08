@@ -1,7 +1,13 @@
-# Changelog
 
 All notable changes to Nova Browser are listed here, newest first.
 
+## [1.4.7] - 2026-12-08
+
+### Fixed
+- Fullscreen & crashes: safe toolbar layout casts, immersive/edge-to-edge flag order, Android 16+/large-screen guards, hardened Gecko display re-attach, null-safe browser fragment.
+- True video-only PiP: isolates playing <video> fullscreen-on-black, hides toolbars, clamped aspect, Play/Pause action, Android 12+ auto-enter, 3-dot menu PiP item.
+- Simultaneous multi-tab audio: keep-alive GeckoSessions on tab switch (0ms gap), masks visibility transitions while media plays.
+- Video downloader overhaul (2.5s auto-hide kept): nova-video 1.2.6 SPA/blob handling, native direct downloads, 3-way parallel pool, foreground service, live progress in Downloads list.
 ## [1.4.6] - 2026-09-24
 
 ### Changed

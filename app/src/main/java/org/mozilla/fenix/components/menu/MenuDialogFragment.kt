@@ -656,6 +656,9 @@ class MenuDialogFragment : BottomSheetDialogFragment() {
                                             requireContext(),
                                             novaCurrentHost,
                                         )
+                                        org.mozilla.fenix.components.NovaMediaBridge.syncKeepAliveHosts(
+                                            requireContext(),
+                                        )
                                         novaAllowBackgroundEnabled = !novaAllowBackgroundEnabled
                                     }
                                 }
@@ -668,6 +671,22 @@ class MenuDialogFragment : BottomSheetDialogFragment() {
                                             selectTab = true,
                                         )
                                     }
+                                    Unit
+                                }
+
+                                val novaPipVisible =
+                                    (novaCurrentUrl.startsWith("http://") || novaCurrentUrl.startsWith("https://")) &&
+                                        requireContext().packageManager.hasSystemFeature(
+                                            android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE,
+                                        )
+                                val onNovaPictureInPictureClick = {
+                                    val homeAct = activity as? org.mozilla.fenix.HomeActivity
+                                    org.mozilla.fenix.components.NovaMediaBridge.requestIsolateVideoForPip()
+                                    dismissAllowingStateLoss()
+                                    homeAct?.window?.decorView?.postDelayed(
+                                        { homeAct.enterNovaVideoPip() },
+                                        80L,
+                                    )
                                     Unit
                                 }
 
@@ -747,6 +766,8 @@ class MenuDialogFragment : BottomSheetDialogFragment() {
                                     onNovaViewSource = onNovaViewSource,
                                     novaVideoDownloaderEnabled = novaVideoDownloaderEnabled,
                                     onNovaVideoDownloaderToggle = onNovaVideoDownloaderToggle,
+                                    novaPipVisible = novaPipVisible,
+                                    onNovaPictureInPictureClick = onNovaPictureInPictureClick,
                                     isAllWebExtensionsDisabled = isAllWebExtensionsDisabled,
                                     showIPProtection = components.ipProtection.store.state.isEligible,
                                     ipProtectionMenuState = ipProtectionMenuState,

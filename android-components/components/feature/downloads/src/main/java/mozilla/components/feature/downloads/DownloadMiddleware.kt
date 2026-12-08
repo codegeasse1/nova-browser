@@ -223,6 +223,7 @@ class DownloadMiddleware(
 
     @VisibleForTesting
     internal fun sendDownloadIntent(download: DownloadState) {
+        if (download.id.startsWith("nova-ytdlp-")) return
         if (download.status !in arrayOf(COMPLETED, CANCELLED, FAILED)) {
             val intent = Intent(applicationContext, downloadServiceClass)
             intent.putExtra(DownloadManager.EXTRA_DOWNLOAD_ID, download.id)

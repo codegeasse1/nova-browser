@@ -69,6 +69,7 @@ import mozilla.components.browser.thumbnails.BrowserThumbnails
 import mozilla.components.browser.toolbar.BrowserToolbar
 import mozilla.components.compose.browser.toolbar.store.BrowserToolbarStore
 import mozilla.components.concept.base.crash.Breadcrumb
+import mozilla.components.concept.engine.mediasession.MediaSession
 import mozilla.components.concept.engine.permission.SitePermissions
 import mozilla.components.concept.engine.prompt.ShareData
 import mozilla.components.concept.storage.Address
@@ -180,6 +181,7 @@ import org.mozilla.fenix.components.FenixAutocompletePrompt
 import org.mozilla.fenix.components.FenixEmailMaskPrompt
 import org.mozilla.fenix.components.FenixSuggestStrongPasswordPrompt
 import org.mozilla.fenix.components.FindInPageIntegration
+import org.mozilla.fenix.components.NovaMediaBridge
 import org.mozilla.fenix.components.accounts.FxaWebChannelIntegration
 import org.mozilla.fenix.components.appstate.AppAction
 import org.mozilla.fenix.components.appstate.AppAction.MessagingAction
@@ -914,6 +916,16 @@ abstract class BaseBrowserFragment :
             activity = requireActivity(),
             crashReporting = context.components.analytics.crashReporter,
             tabId = customTabSessionId,
+            paramsProvider = {
+                val tab = getCurrentTab()
+                val autoEnter = tab?.content?.fullScreen == true &&
+                    tab.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
+                NovaMediaBridge.buildPipParams(requireContext(), tab, autoEnter)
+            },
+            onBeforeEnterPip = {
+                NovaMediaBridge.requestIsolateVideoForPip()
+                expandBrowserView()
+            },
         )
 
         biometricPromptFeature.set(
@@ -1325,6 +1337,26 @@ abstract class BaseBrowserFragment :
             flow.mapNotNull { state -> state.findTabOrCustomTabOrSelectedTab(customTabSessionId) }
                 .distinctUntilChangedBy { tab -> tab.content.pictureInPictureEnabled }
                 .collect { tab -> pipModeChanged(tab) }
+        }
+
+        store.flowScoped(viewLifecycleOwner, Dispatchers.Main) { flow ->
+            flow.mapNotNull { state -> state.findTabOrCustomTabOrSelectedTab(customTabSessionId) }
+                .distinctUntilChangedBy { tab ->
+                    Triple(
+                        tab.content.fullScreen,
+                        tab.mediaSessionState?.playbackState,
+                        tab.mediaSessionState?.elementMetadata,
+                    )
+                }
+                .collect { tab ->
+                    val act = activity ?: return@collect
+                    val autoEnter = tab.content.fullScreen &&
+                        tab.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
+                    NovaMediaBridge.updateActivityPipParams(act, tab, autoEnter)
+                    if (tab.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING) {
+                        NovaMediaBridge.requestProbeVideo()
+                    }
+                }
         }
 
         binding.swipeRefresh.isEnabled = shouldPullToRefreshBeEnabled(false)
@@ -1985,6 +2017,7 @@ abstract class BaseBrowserFragment :
 
     override fun onStart() {
         super.onStart()
+        NovaMediaBridge.bindActivity(activity)
 
         sitePermissionsFeature.withFeature {
             it.learnMoreUrlProvider = sitePermissionsLearnMoreUrlProvider
@@ -1996,10 +2029,11 @@ abstract class BaseBrowserFragment :
         super.onStop()
         dismissDownloadDialogs()
 
+        val inPip = activity?.isInPictureInPictureMode == true
         requireComponents.core.store.state.findTabOrCustomTabOrSelectedTab(customTabSessionId)
             ?.let { session ->
                 // If we didn't enter PiP, exit full screen on stop
-                if (!session.content.pictureInPictureEnabled && fullScreenFeature.onBackPressed()) {
+                if (!session.content.pictureInPictureEnabled && !inPip && fullScreenFeature.onBackPressed()) {
                     fullScreenChanged(false)
                 }
             }
@@ -2193,8 +2227,35 @@ abstract class BaseBrowserFragment :
         }
     }
 
+    /**
+     * Nova: enters true video-only Picture-in-Picture for the active tab (even if not fullscreen).
+     */
+    fun enterNovaVideoPip(): Boolean {
+        val feature = pipFeature ?: return false
+        NovaMediaBridge.requestIsolateVideoForPip()
+        expandBrowserView()
+        return try {
+            feature.enterPipModeCompat()
+        } catch (_: Exception) {
+            if (getCurrentTab()?.content?.fullScreen != true) {
+                collapseBrowserView()
+            }
+            NovaMediaBridge.requestRestoreVideoFromPip()
+            false
+        }
+    }
+
     final override fun onPictureInPictureModeChanged(isInPipMode: Boolean) {
-        if (isInPipMode) MediaState.pictureInPicture.record(NoExtras())
+        if (isInPipMode) {
+            MediaState.pictureInPicture.record(NoExtras())
+            NovaMediaBridge.requestIsolateVideoForPip()
+            expandBrowserView()
+        } else {
+            NovaMediaBridge.requestRestoreVideoFromPip()
+            if (getCurrentTab()?.content?.fullScreen != true) {
+                collapseBrowserView()
+            }
+        }
         pipFeature?.onPictureInPictureModeChanged(isInPipMode)
     }
 
@@ -2209,11 +2270,12 @@ abstract class BaseBrowserFragment :
     @VisibleForTesting
     internal fun fullScreenChanged(inFullScreen: Boolean) {
         val activity = activity ?: return
+        val binding = _binding ?: return
         if (inFullScreen) {
             // Close find in page bar if opened
             findInPageIntegration.onBackPressed()
 
-            if (requireComponents.settings.shouldShowFullScreenToast) {
+            if (requireComponents.settings.shouldShowFullScreenToast && !activity.isInPictureInPictureMode) {
                 FullScreenNotificationToast(
                     activity = activity,
                     gestureNavString = getString(R.string.exit_fullscreen_with_gesture_short),
@@ -2254,7 +2316,8 @@ abstract class BaseBrowserFragment :
 
     @VisibleForTesting(otherwise = VisibleForTesting.PROTECTED)
     internal fun expandBrowserView() {
-        browserToolbar.apply {
+        val binding = _binding ?: return
+        _browserToolbar?.apply {
             collapse()
             gone()
         }
@@ -2267,16 +2330,18 @@ abstract class BaseBrowserFragment :
             collapse()
             isVisible = false
         }
-        val browserEngine = getSwipeRefreshLayout().layoutParams as CoordinatorLayout.LayoutParams
-        browserEngine.behavior = null
-        browserEngine.bottomMargin = 0
-        browserEngine.topMargin = 0
+        val browserEngine = getSwipeRefreshLayout().layoutParams as? CoordinatorLayout.LayoutParams
+        if (browserEngine != null) {
+            browserEngine.behavior = null
+            browserEngine.bottomMargin = 0
+            browserEngine.topMargin = 0
+        }
         getSwipeRefreshLayout().apply {
             translationY = 0f
             requestLayout()
         }
 
-        getEngineView().apply {
+        binding.engineView.apply {
             setDynamicToolbarMaxHeight(0)
             setVerticalClipping(0)
         }
@@ -2284,6 +2349,7 @@ abstract class BaseBrowserFragment :
 
     @VisibleForTesting(otherwise = VisibleForTesting.PROTECTED)
     internal fun collapseBrowserView() {
+        if (_binding == null || _browserToolbar == null) return
         if (webAppToolbarShouldBeVisible) {
             browserToolbar.visible()
             browserNavigationBar?.visible()

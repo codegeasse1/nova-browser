@@ -225,7 +225,7 @@ class BrowserToolbarComposable(
             return
         }
 
-        (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+        (layout.layoutParams as? CoordinatorLayout.LayoutParams)?.apply {
             (behavior as? EngineViewScrollingBehavior)?.forceExpand()
         }
     }
@@ -236,21 +236,21 @@ class BrowserToolbarComposable(
             return
         }
 
-        (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+        (layout.layoutParams as? CoordinatorLayout.LayoutParams)?.apply {
             (behavior as? EngineViewScrollingBehavior)?.forceCollapse()
         }
     }
 
     override fun enableScrolling() {
         if (!container.isKeyboardVisible()) {
-            (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+            (layout.layoutParams as? CoordinatorLayout.LayoutParams)?.apply {
                 (behavior as? EngineViewScrollingBehavior)?.enableScrolling()
             }
         }
     }
 
     override fun disableScrolling() {
-        (layout.layoutParams as CoordinatorLayout.LayoutParams).apply {
+        (layout.layoutParams as? CoordinatorLayout.LayoutParams)?.apply {
             (behavior as? EngineViewScrollingBehavior)?.disableScrolling()
         }
     }

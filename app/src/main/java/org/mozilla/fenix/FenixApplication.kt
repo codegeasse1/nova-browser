@@ -173,6 +173,7 @@ open class FenixApplication : Application(), Provider, ThemeProvider {
         private const val NOVA_SHIELD_ADDON_ID = "nova-shield@nova.browser"
         private const val NOVA_UBLOCK_ADDON_ID = "uBlock0@raymondhill.net"
         private const val NOVA_VIDEO_ADDON_ID = "nova-video@nova.browser"
+        private const val NOVA_MEDIA_ADDON_ID = "nova-media@nova.browser"
     }
 
     init {
@@ -952,6 +953,15 @@ open class FenixApplication : Application(), Provider, ThemeProvider {
                 }
             },
             onError = { org.mozilla.fenix.components.NovaDebugLog.log(applicationContext, "Nova Video Downloader install error: ${it.message}") },
+        )
+        engine.installBuiltInWebExtension(
+            id = NOVA_MEDIA_ADDON_ID,
+            url = "resource://android/assets/extensions/nova-media/",
+            onSuccess = { extension ->
+                org.mozilla.fenix.components.NovaDebugLog.log(applicationContext, "Nova Media installed: ${extension.id}")
+                org.mozilla.fenix.components.NovaMediaBridge.registerHandler(applicationContext, extension)
+            },
+            onError = { org.mozilla.fenix.components.NovaDebugLog.log(applicationContext, "Nova Media install error: ${it.message}") },
         )
     }
 

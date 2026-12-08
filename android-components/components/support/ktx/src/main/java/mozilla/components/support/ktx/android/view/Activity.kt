@@ -34,6 +34,8 @@ fun Activity.enterImmersiveMode(
     setOnApplyWindowInsetsListener: (String, OnApplyWindowInsetsListener) ->
     Unit = { _, listener -> ViewCompat.setOnApplyWindowInsetsListener(window.decorView, listener) },
 ) {
+    tryEnableEnterEdgeToEdge()
+
     insetsController.hideInsets()
 
     val insetsListener = OnApplyWindowInsetsListener { view, insetsCompat ->
@@ -45,8 +47,7 @@ fun Activity.enterImmersiveMode(
     }
 
     setOnApplyWindowInsetsListener(IMMERSIVE_MODE_WINDOW_INSETS_LISTENER, insetsListener)
-
-    tryEnableEnterEdgeToEdge()
+    ViewCompat.requestApplyInsets(window.decorView)
 }
 
 private fun WindowInsetsControllerCompat.hideInsets() {
@@ -70,11 +71,12 @@ fun Activity.exitImmersiveMode(
     unregisterOnApplyWindowInsetsListener: (String) ->
     Unit = { ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null) },
 ) {
+    tryDisableEdgeToEdge()
+
     insetsController.show(WindowInsetsCompat.Type.systemBars())
 
     unregisterOnApplyWindowInsetsListener(IMMERSIVE_MODE_WINDOW_INSETS_LISTENER)
-
-    tryDisableEdgeToEdge()
+    ViewCompat.requestApplyInsets(window.decorView)
 }
 
 /**
@@ -105,8 +107,10 @@ fun Activity.tryEnableEnterEdgeToEdge() {
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
         )
-        window.attributes.layoutInDisplayCutoutMode =
+        val attrs = window.attributes
+        attrs.layoutInDisplayCutoutMode =
             WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        window.attributes = attrs
     }
 }
 
@@ -116,7 +120,9 @@ fun Activity.tryEnableEnterEdgeToEdge() {
 fun Activity.tryDisableEdgeToEdge() {
     if (SDK_INT >= VERSION_CODES.P) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
-        window.attributes.layoutInDisplayCutoutMode =
+        val attrs = window.attributes
+        attrs.layoutInDisplayCutoutMode =
             WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        window.attributes = attrs
     }
 }

@@ -1,0 +1,30 @@
+{
+  "manifest_version": 2,
+  "name": "Nova Media Controller",
+  "version": "1.0.0",
+  "description": "Provides true video-only Picture-in-Picture isolation and keeps playing media active across tabs.",
+  "permissions": [
+    "geckoViewAddons",
+    "tabs",
+    "nativeMessaging",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "applications": {
+    "gecko": {
+      "id": "nova-media@nova.browser",
+      "strict_min_version": "115.0"
+    }
+  }
+}
