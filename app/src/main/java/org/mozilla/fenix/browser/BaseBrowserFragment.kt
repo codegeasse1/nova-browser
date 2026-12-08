@@ -1349,7 +1349,7 @@ abstract class BaseBrowserFragment :
                     )
                 }
                 .collect { tab ->
-                    val act = activity ?: return@collect
+                    val act = activity
                     val autoEnter = tab.content.fullScreen &&
                         tab.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
                     NovaMediaBridge.updateActivityPipParams(act, tab, autoEnter)
