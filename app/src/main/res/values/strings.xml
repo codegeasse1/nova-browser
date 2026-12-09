@@ -4347,4 +4347,6 @@
     <string name="nova_pip_action_pause">Pause</string>
     <string name="nova_ytdlp_downloading_title">Downloading video</string>
     <string name="nova_ytdlp_downloading_text">Preparing download…</string>
+    <string name="browser_menu_developer_tools">Developer Tools</string>
+    <string name="browser_menu_developer_tools_hint">Inspect elements, console logs, network requests, sources, and storage.</string>
 </resources>

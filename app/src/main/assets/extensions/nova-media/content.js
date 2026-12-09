@@ -31,6 +31,7 @@
   /* ------------------------------------------------------------------ */
 
   let hostKeepAlive = false;
+  let pipActive = false;
   let playingMedia = new Set();
 
   function normalizeHost(h) {
@@ -77,7 +78,7 @@
   }
 
   function shouldKeepVisible() {
-    return hostKeepAlive || hasActiveMedia();
+    return pipActive || hostKeepAlive || hasActiveMedia();
   }
 
   const hiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
@@ -180,7 +181,9 @@
       height: 100vh !important;
     }
     [data-nova-pip-hide="1"] {
-      display: none !important;
+      visibility: hidden !important;
+      opacity: 0 !important;
+      pointer-events: none !important;
     }
     [data-nova-pip-ancestor="1"] {
       position: fixed !important;
@@ -228,7 +231,6 @@
     }
   `;
 
-  let pipActive = false;
   let pipVideo = null;
   let savedControls = null;
   let savedScroll = null;
@@ -426,7 +428,26 @@
   function enterPipInFrame() {
     const best = pickBestVideo();
     if (!best) return false;
+    if (pipActive && pipVideo === best && best.isConnected) {
+      if (best.paused && !best.ended) {
+        try { best.play().catch(() => {}); } catch (e) {}
+      }
+      return true;
+    }
+    const wasPlaying = !best.paused && !best.ended;
     isolateTarget(best, true);
+    if (wasPlaying) {
+      setTimeout(() => {
+        if (pipActive && pipVideo === best && best.paused && !best.ended) {
+          try { best.play().catch(() => {}); } catch (e) {}
+        }
+      }, 150);
+      setTimeout(() => {
+        if (pipActive && pipVideo === best && best.paused && !best.ended) {
+          try { best.play().catch(() => {}); } catch (e) {}
+        }
+      }, 400);
+    }
     const w = best.videoWidth || Math.round(best.getBoundingClientRect().width) || 16;
     const h = best.videoHeight || Math.round(best.getBoundingClientRect().height) || 9;
     try {
@@ -470,6 +491,11 @@
       refreshHostKeepAlive(msg.hosts);
     } else if (msg.type === "novaMedia:enterPip") {
       enterPipInFrame();
+    } else if (msg.type === "novaMedia:resumePip") {
+      const v = pipVideo || pickBestVideo();
+      if (v && v.paused && !v.ended) {
+        try { v.play().catch(() => {}); } catch (e) {}
+      }
     } else if (msg.type === "novaMedia:exitPip") {
       restorePip();
     } else if (msg.type === "novaMedia:probeVideo") {

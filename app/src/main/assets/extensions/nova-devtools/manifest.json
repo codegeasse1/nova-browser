@@ -1,0 +1,37 @@
+{
+  "manifest_version": 2,
+  "name": "Nova Developer Tools",
+  "version": "1.0.0",
+  "description": "In-browser DevTools tab with Elements, Console, Sources, Network, and Application panels.",
+  "permissions": [
+    "geckoViewAddons",
+    "nativeMessaging",
+    "tabs",
+    "webRequest",
+    "cookies",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    "devtools.html",
+    "devtools.css",
+    "devtools.js"
+  ],
+  "applications": {
+    "gecko": {
+      "id": "nova-devtools@nova.browser",
+      "strict_min_version": "115.0"
+    }
+  }
+}

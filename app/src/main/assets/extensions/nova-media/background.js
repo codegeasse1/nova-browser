@@ -82,6 +82,13 @@ async function handleNativeCommand(msg) {
     const tab = await getActiveTab();
     if (!tab || typeof tab.id !== "number") return;
     browser.tabs.sendMessage(tab.id, { type: "novaMedia:probeVideo" }).catch(() => {});
+    return;
+  }
+
+  if (msg.action === "resumePip") {
+    const tab = await getActiveTab();
+    if (!tab || typeof tab.id !== "number") return;
+    browser.tabs.sendMessage(tab.id, { type: "novaMedia:resumePip" }).catch(() => {});
   }
 }
 

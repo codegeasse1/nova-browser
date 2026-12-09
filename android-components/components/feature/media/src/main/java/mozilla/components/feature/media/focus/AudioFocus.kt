@@ -67,10 +67,11 @@ internal class AudioFocus(
                 resumeOnFocusGain = false
             }
             AudioManager.AUDIOFOCUS_REQUEST_FAILED -> {
-                // Failed: Pause media since we didn't get audio focus.
-                // On API 35+, this is also returned when the app is in the background without a
-                // foreground service, instead of throwing an exception.
-                sessionState?.mediaSessionState?.controller?.pause()
+                // Failed: Pause media since we didn't get audio focus, unless currently
+                // in Picture-in-Picture where foreground transition can transiently race.
+                if (sessionState?.content?.pictureInPictureEnabled != true) {
+                    sessionState?.mediaSessionState?.controller?.pause()
+                }
                 playDelayed = false
                 resumeOnFocusGain = false
             }

@@ -674,6 +674,12 @@ class MenuDialogFragment : BottomSheetDialogFragment() {
                                     Unit
                                 }
 
+                                val onNovaDeveloperTools = {
+                                    org.mozilla.fenix.components.NovaDevToolsBridge.openDevTools(novaCurrentUrl)
+                                    dismissAllowingStateLoss()
+                                    Unit
+                                }
+
                                 val novaPipVisible =
                                     (novaCurrentUrl.startsWith("http://") || novaCurrentUrl.startsWith("https://")) &&
                                         requireContext().packageManager.hasSystemFeature(
@@ -764,6 +770,7 @@ class MenuDialogFragment : BottomSheetDialogFragment() {
                                     novaAllowBackgroundEnabled = novaAllowBackgroundEnabled,
                                     onNovaAllowBackgroundToggle = onNovaAllowBackgroundToggle,
                                     onNovaViewSource = onNovaViewSource,
+                                    onNovaDeveloperTools = onNovaDeveloperTools,
                                     novaVideoDownloaderEnabled = novaVideoDownloaderEnabled,
                                     onNovaVideoDownloaderToggle = onNovaVideoDownloaderToggle,
                                     novaPipVisible = novaPipVisible,

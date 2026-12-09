@@ -74,9 +74,10 @@ object NovaPlaybackKeeper {
             } ?: return
             val engineSession = matchingTab.engineState.engineSession as? GeckoEngineSession ?: return
             val playing = matchingTab.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
+            val inPip = matchingTab.content.pictureInPictureEnabled
             val url = matchingTab.content.url
             val hostEnabled = url.isNotBlank() && NovaBackgroundSites.hostOf(url) in enabledHosts
-            if (playing || hostEnabled) {
+            if (playing || inPip || hostEnabled) {
                 engineSession.keepVisibleInBackground()
                 handler?.post {
                     try {
@@ -99,11 +100,12 @@ object NovaPlaybackKeeper {
         val enabledHosts = NovaBackgroundSites.keepAliveHosts(context)
         for (tab in state.tabs) {
             val playing = tab.mediaSessionState?.playbackState == MediaSession.PlaybackState.PLAYING
+            val inPip = tab.content.pictureInPictureEnabled
             val url = tab.content.url
             val hostEnabled = url.isNotBlank() && NovaBackgroundSites.hostOf(url) in enabledHosts
             // Keep a non-selected tab that is actually playing (cross-tab simultaneous
-            // playback) and any enabled site that is playing or in the background.
-            val keepVisible = (playing && tab.id != selectedId) || (hostEnabled && (isBackgrounded || playing))
+            // playback), any tab currently in PiP, and any enabled site that is playing or backgrounded.
+            val keepVisible = (playing && tab.id != selectedId) || inPip || (hostEnabled && (isBackgrounded || playing))
             if (keepVisible) {
                 (tab.engineState.engineSession as? GeckoEngineSession)?.keepVisibleInBackground()
             }

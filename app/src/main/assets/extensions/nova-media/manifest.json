@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Nova Media Controller",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Provides true video-only Picture-in-Picture isolation and keeps playing media active across tabs.",
   "permissions": [
     "geckoViewAddons",

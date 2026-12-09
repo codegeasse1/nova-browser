@@ -148,6 +148,7 @@ fun MainMenu(
     novaAllowBackgroundEnabled: Boolean = false,
     onNovaAllowBackgroundToggle: () -> Unit = {},
     onNovaViewSource: () -> Unit = {},
+    onNovaDeveloperTools: () -> Unit = {},
     novaVideoDownloaderEnabled: Boolean = true,
     onNovaVideoDownloaderToggle: () -> Unit = {},
     novaPipVisible: Boolean = false,
@@ -379,6 +380,13 @@ fun MainMenu(
                     description = stringResource(id = R.string.browser_menu_view_page_source_hint),
                     beforeIconPainter = painterResource(id = iconsR.drawable.mozac_ic_settings_24),
                     onClick = onNovaViewSource,
+                )
+
+                MenuItem(
+                    label = stringResource(id = R.string.browser_menu_developer_tools),
+                    description = stringResource(id = R.string.browser_menu_developer_tools_hint),
+                    beforeIconPainter = painterResource(id = R.drawable.nova_ic_devtools),
+                    onClick = onNovaDeveloperTools,
                 )
             }
         }

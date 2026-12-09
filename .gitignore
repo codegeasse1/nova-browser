@@ -111,3 +111,4 @@ manifest.json
 !app/src/main/assets/extensions/ublock_origin/manifest.json
 !app/src/main/assets/extensions/nova-video/manifest.json
 !app/src/main/assets/extensions/nova-media/manifest.json
+!app/src/main/assets/extensions/nova-devtools/manifest.json

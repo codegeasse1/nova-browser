@@ -24,7 +24,10 @@ class NovaPipReceiver : BroadcastReceiver() {
         if (media.playbackState == MediaSession.PlaybackState.PLAYING) {
             media.controller.pause()
         } else {
+            (tab.engineState.engineSession as? mozilla.components.browser.engine.gecko.GeckoEngineSession)
+                ?.keepVisibleInBackground()
             media.controller.play()
+            NovaMediaBridge.requestResumeVideoInPip()
         }
     }
 

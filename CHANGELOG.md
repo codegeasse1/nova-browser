@@ -1,6 +1,14 @@
 
 All notable changes to Nova Browser are listed here, newest first.
 
+## [1.4.8] - 2026-12-09
+
+### Fixed
+- PiP pause/resume on YouTube/media: keeps the MediaSessionService alive during PiP pauses (Android 12-16 audio-focus safe), skips transient focus-loss pauses while in PiP, preserves video visibility during isolation, and re-nudges playback + explicit resume on Play tap.
+
+### Added
+- Quetta-style Developer Tools (3-dot menu -> Developer Tools): dark-themed inspector with Network waterfall/headers/payload/response/cURL, Elements DOM tree + tap-to-inspect + style/attribute editor, Console + JS REPL, Sources viewer, Application cookies/localStorage/sessionStorage info.
+
 ## [1.4.7] - 2026-12-08
 
 ### Fixed

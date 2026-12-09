@@ -152,6 +152,14 @@ object NovaMediaBridge {
         }
     }
 
+    /** Nudges the isolated PiP `<video>` to resume playback if a player suppressed MediaSession play. */
+    fun requestResumeVideoInPip() {
+        try {
+            activePort?.postMessage(JSONObject().put("action", "resumePip"))
+        } catch (_: Exception) {
+        }
+    }
+
     fun buildPipParams(
         context: Context,
         session: SessionState?,

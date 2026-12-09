@@ -2232,6 +2232,8 @@ abstract class BaseBrowserFragment :
      */
     fun enterNovaVideoPip(): Boolean {
         val feature = pipFeature ?: return false
+        (getCurrentTab()?.engineState?.engineSession as? mozilla.components.browser.engine.gecko.GeckoEngineSession)
+            ?.keepVisibleInBackground()
         NovaMediaBridge.requestIsolateVideoForPip()
         expandBrowserView()
         return try {
@@ -2248,6 +2250,8 @@ abstract class BaseBrowserFragment :
     final override fun onPictureInPictureModeChanged(isInPipMode: Boolean) {
         if (isInPipMode) {
             MediaState.pictureInPicture.record(NoExtras())
+            (getCurrentTab()?.engineState?.engineSession as? mozilla.components.browser.engine.gecko.GeckoEngineSession)
+                ?.keepVisibleInBackground()
             NovaMediaBridge.requestIsolateVideoForPip()
             expandBrowserView()
         } else {

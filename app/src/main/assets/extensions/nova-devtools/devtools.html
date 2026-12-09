@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Nova DevTools</title>
+  <link rel="stylesheet" href="devtools.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top DevTools Tab Bar (Quetta / Chrome DevTools Dark Theme) -->
+    <header class="dt-topbar">
+      <button id="btn-picker" class="dt-icon-btn" title="Select an element in the page to inspect">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 10V6a2 2 0 0 1 2-2h4M20 10V6a2 2 0 0 0-2-2h-4M4 14v4a2 2 0 0 0 2 2h4" />
+          <path d="m13 13 7 3-3 1-1 3-3-7Z" fill="currentColor" stroke="none" />
+        </svg>
+      </button>
+
+      <nav class="dt-tabs" role="tablist">
+        <button class="dt-tab active" data-panel="network" role="tab">Network</button>
+        <button class="dt-tab" data-panel="elements" role="tab">Elements</button>
+        <button class="dt-tab" data-panel="console" role="tab">Console</button>
+        <button class="dt-tab" data-panel="sources" role="tab">Sources</button>
+        <button class="dt-tab" data-panel="application" role="tab">Application</button>
+      </nav>
+
+      <div class="dt-topbar-actions">
+        <select id="tab-selector" class="dt-select" title="Target tab"></select>
+        <button id="btn-reload-target" class="dt-icon-btn" title="Reload inspected page">↻</button>
+        <button id="btn-focus-target" class="dt-icon-btn" title="Switch back to inspected page">↗</button>
+      </div>
+    </header>
+
+    <!-- Target Info Strip -->
+    <div class="dt-target-strip">
+      <span id="target-url" class="dt-target-url">Connecting to target tab…</span>
+      <span id="status-pill" class="dt-status-pill">Live</span>
+    </div>
+
+    <!-- Main Panels -->
+    <main class="dt-main">
+
+      <!-- ==================== NETWORK PANEL ==================== -->
+      <section id="panel-network" class="dt-panel active">
+        <div class="dt-toolbar">
+          <button id="net-record" class="dt-icon-btn recording" title="Record network log">●</button>
+          <button id="net-clear" class="dt-icon-btn" title="Clear">⊘</button>
+          <label class="dt-check"><input type="checkbox" id="net-preserve" /> Preserve log</label>
+          <input id="net-search" class="dt-input dt-search" type="search" placeholder="Filter (url, method, status…)" />
+        </div>
+        <div class="dt-chip-row" id="net-type-chips">
+          <button class="dt-chip active" data-type="all">All</button>
+          <button class="dt-chip" data-type="xhr">Fetch/XHR</button>
+          <button class="dt-chip" data-type="doc">Doc</button>
+          <button class="dt-chip" data-type="css">CSS</button>
+          <button class="dt-chip" data-type="js">JS</button>
+          <button class="dt-chip" data-type="font">Font</button>
+          <button class="dt-chip" data-type="img">Img</button>
+          <button class="dt-chip" data-type="other">Other</button>
+        </div>
+
+        <!-- Waterfall Ruler Summary -->
+        <div id="net-waterfall-bar" class="dt-waterfall-header">
+          <span id="net-summary-text">0 requests</span>
+          <div class="dt-ruler" id="net-ruler"></div>
+        </div>
+
+        <div class="dt-split-vertical">
+          <div class="dt-table-wrap">
+            <table class="dt-table" id="net-table">
+              <thead>
+                <tr>
+                  <th class="col-name">Name</th>
+                  <th class="col-status">Status</th>
+                  <th class="col-type">Type</th>
+                  <th class="col-init">Initiator</th>
+                  <th class="col-size">Size</th>
+                  <th class="col-time">Time</th>
+                </tr>
+              </thead>
+              <tbody id="net-tbody"></tbody>
+            </table>
+          </div>
+
+          <!-- Network Request Detail Drawer -->
+          <div id="net-detail" class="dt-drawer hidden">
+            <div class="dt-drawer-bar">
+              <div class="dt-subtabs" id="net-detail-tabs">
+                <button class="dt-subtab active" data-dtab="headers">Headers</button>
+                <button class="dt-subtab" data-dtab="payload">Payload</button>
+                <button class="dt-subtab" data-dtab="response">Response</button>
+                <button class="dt-subtab" data-dtab="timing">Waterfall</button>
+              </div>
+              <div class="dt-drawer-btns">
+                <button id="net-copy-curl" class="dt-mini-btn">Copy cURL</button>
+                <button id="net-detail-close" class="dt-icon-btn">✕</button>
+              </div>
+            </div>
+            <div id="net-detail-body" class="dt-drawer-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== ELEMENTS PANEL ==================== -->
+      <section id="panel-elements" class="dt-panel">
+        <div class="dt-toolbar">
+          <button id="el-refresh" class="dt-mini-btn">↻ Refresh DOM</button>
+          <input id="el-search" class="dt-input dt-search" type="search" placeholder="Find CSS selector, #id, .class, tag" />
+          <button id="el-search-btn" class="dt-mini-btn">Find</button>
+        </div>
+        <div id="el-search-results" class="dt-search-results hidden"></div>
+
+        <div class="dt-split-vertical">
+          <div id="dom-tree" class="dt-dom-tree"></div>
+
+          <!-- Selected Node Inspector Drawer -->
+          <div id="el-inspector" class="dt-drawer hidden">
+            <div class="dt-drawer-bar">
+              <div class="dt-subtabs" id="el-inspector-tabs">
+                <button class="dt-subtab active" data-etab="styles">Styles</button>
+                <button class="dt-subtab" data-etab="computed">Computed</button>
+                <button class="dt-subtab" data-etab="attrs">Attributes</button>
+                <button class="dt-subtab" data-etab="html">outerHTML</button>
+              </div>
+              <div class="dt-drawer-btns">
+                <button id="el-delete-node" class="dt-mini-btn danger">Delete</button>
+                <button id="el-inspector-close" class="dt-icon-btn">✕</button>
+              </div>
+            </div>
+            <div id="el-inspector-body" class="dt-drawer-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== CONSOLE PANEL ==================== -->
+      <section id="panel-console" class="dt-panel">
+        <div class="dt-toolbar">
+          <button id="con-clear" class="dt-icon-btn" title="Clear console">⊘</button>
+          <label class="dt-check"><input type="checkbox" id="con-preserve" /> Preserve</label>
+          <input id="con-filter" class="dt-input dt-search" type="search" placeholder="Filter logs" />
+        </div>
+        <div class="dt-chip-row" id="con-level-chips">
+          <button class="dt-chip active" data-level="all">All</button>
+          <button class="dt-chip" data-level="log">Info/Log</button>
+          <button class="dt-chip" data-level="warn">Warnings</button>
+          <button class="dt-chip" data-level="error">Errors</button>
+        </div>
+        <div id="con-list" class="dt-console-list"></div>
+        <form id="con-repl" class="dt-repl-bar">
+          <span class="dt-repl-prompt">&gt;</span>
+          <input id="con-input" class="dt-repl-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Evaluate JS in page…" />
+          <button type="submit" class="dt-mini-btn primary">Run</button>
+        </form>
+      </section>
+
+      <!-- ==================== SOURCES PANEL ==================== -->
+      <section id="panel-sources" class="dt-panel">
+        <div class="dt-toolbar">
+          <button id="src-refresh" class="dt-mini-btn">↻ Reload Tree</button>
+          <input id="src-filter" class="dt-input dt-search" type="search" placeholder="Filter scripts / styles" />
+        </div>
+        <div class="dt-split-vertical">
+          <div id="src-list" class="dt-source-list"></div>
+          <div class="dt-source-viewer-wrap">
+            <div id="src-viewer-head" class="dt-drawer-bar">
+              <span id="src-viewer-name" class="dt-muted">Select a source file above</span>
+              <button id="src-copy" class="dt-mini-btn">Copy</button>
+            </div>
+            <pre id="src-viewer" class="dt-code-viewer"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== APPLICATION PANEL ==================== -->
+      <section id="panel-application" class="dt-panel">
+        <div class="dt-toolbar">
+          <button id="app-refresh" class="dt-mini-btn">↻ Refresh</button>
+          <div class="dt-subtabs" id="app-subtabs">
+            <button class="dt-subtab active" data-atab="cookies">Cookies</button>
+            <button class="dt-subtab" data-atab="local">localStorage</button>
+            <button class="dt-subtab" data-atab="session">sessionStorage</button>
+            <button class="dt-subtab" data-atab="info">Page Info</button>
+          </div>
+        </div>
+        <div id="app-body" class="dt-app-body"></div>
+      </section>
+
+    </main>
+  </div>
+
+  <script src="devtools.js"></script>
+</body>
+</html>

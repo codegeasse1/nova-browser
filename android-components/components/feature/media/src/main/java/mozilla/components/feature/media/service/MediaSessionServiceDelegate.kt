@@ -182,7 +182,8 @@ internal class MediaSessionServiceDelegate(
         // staying alive indefinitely.
         val wasTransientLoss = isTransientAudioFocusLoss
         isTransientAudioFocusLoss = false
-        if (!wasTransientLoss) {
+        val keepAliveForPip = sessionState.content.pictureInPictureEnabled
+        if (!wasTransientLoss && !keepAliveForPip) {
             unregisterBecomingNoisyListenerIfNeeded()
             stopForeground()
         }
