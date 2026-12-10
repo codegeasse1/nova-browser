@@ -62,7 +62,18 @@ jobs:
         run: |
           export ANDROID_HOME=$HOME/android-sdk/android-sdk-linux
           export ANDROID_SDK_ROOT=$HOME/android-sdk/android-sdk-linux
-          ./gradlew app:assembleForkRelease -PversionName=$VERSION_NAME --stacktrace --no-daemon
+          set -o pipefail
+          ./gradlew app:assembleForkRelease -PversionName=$VERSION_NAME --stacktrace --no-daemon 2>&1 | tee /tmp/nova-build.log
+
+      - name: Report build error (temporary diagnostic, will be removed)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA="${{ github.sha }}"
+          TAIL="$(tail -c 30000 /tmp/nova-build.log 2>/dev/null || echo 'no log file')"
+          BODY="$(printf 'Nova CI diag (run %s attempt %s commit %s).\n\n```\n%s\n```\n' '${{ github.run_id }}' '${{ github.run_attempt }}' "$SHA" "$TAIL")"
+          gh api "repos/${{ github.repository }}/commits/$SHA/comments" -f body="$BODY" --silent && echo posted-comment || echo comment-post-failed
 
       - name: Setup build tool version variable
         run: |
