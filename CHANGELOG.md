@@ -1,6 +1,11 @@
 
 All notable changes to Nova Browser are listed here, newest first.
 
+## [1.4.9] - 2026-12-10
+
+### Added
+- Built-in Nova video player: full-featured player (ExoPlayer/Media3 with HLS/DASH, quality/speed/audio/subtitle sheets, gestures, PiP, brightness/volume OSD) opened from any web video via the nova-video extension (2.0.0), with yt-dlp stream pre-extraction/probing and background downloads.
+
 ## [1.4.8] - 2026-12-09
 
 ### Fixed

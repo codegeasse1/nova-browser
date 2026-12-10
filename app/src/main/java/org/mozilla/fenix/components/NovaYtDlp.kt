@@ -10,6 +10,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
@@ -27,7 +28,13 @@ import mozilla.components.browser.state.state.content.DownloadState
 import mozilla.components.concept.engine.EngineSession
 import mozilla.components.concept.engine.webextension.MessageHandler
 import mozilla.components.concept.engine.webextension.WebExtension
+import org.json.JSONArray
 import org.json.JSONObject
+import org.mozilla.fenix.components.player.NovaPlayerStore
+import org.mozilla.fenix.components.player.NovaVideoExtractor
+import org.mozilla.fenix.components.player.NovaVideoPlayerActivity
+import org.mozilla.fenix.components.player.PlayerQualityOption
+import org.mozilla.fenix.components.player.PlayerStreamKind
 import org.mozilla.fenix.ext.components
 import java.io.File
 import java.util.UUID
@@ -146,6 +153,11 @@ object NovaYtDlp {
         }
     }
 
+    /**
+     * Ensures the bundled yt-dlp and ffmpeg binaries are initialized.
+     */
+    fun ensureReady(context: Context): Boolean = ensureInitialized(context.applicationContext)
+
     private fun ensureInitialized(ctx: Context): Boolean {
         if (ready) return true
         synchronized(initLock) {
@@ -190,6 +202,8 @@ object NovaYtDlp {
                 when (json.optString("action")) {
                     "ping" -> ping()
                     "prefs" -> prefs()
+                    "preExtract" -> preExtract(json)
+                    "openPlayer" -> openPlayer(json)
                     "start" -> start(json)
                     "status" -> status(json)
                     "cancel" -> cancel(json)
@@ -267,23 +281,145 @@ object NovaYtDlp {
         return JSONObject().put("ok", true).put("id", download.id)
     }
 
+    private fun preExtract(json: JSONObject): JSONObject {
+        val ctx = appContext ?: return error("Not ready")
+        val targetUrl = json.optString("targetUrl").trim().ifEmpty { json.optString("pageUrl").trim() }
+        if (targetUrl.isEmpty()) return error("Missing targetUrl")
+        val cookies = json.optString("cookies").trim().ifEmpty { null }
+        val userAgent = json.optString("userAgent").trim().ifEmpty { null }
+        val referer = json.optString("referer").trim().ifEmpty { null }
+        NovaVideoExtractor.preExtract(ctx, targetUrl, cookies, userAgent, referer)
+        return JSONObject().put("ok", true)
+    }
+
+    private fun openPlayer(json: JSONObject): JSONObject {
+        val ctx = appContext ?: return error("Not ready")
+        val pageUrl = json.optString("pageUrl").trim()
+        val targetUrl = json.optString("targetUrl").trim().ifEmpty { pageUrl }
+        val title = json.optString("title").trim().ifEmpty { "Video" }
+        val userAgent = json.optString("userAgent").trim()
+        val referer = json.optString("referer").trim().ifEmpty { pageUrl.ifEmpty { null } }
+        val cookies = json.optString("cookies").trim().ifEmpty { null }
+        val isPrivate = json.optBoolean("private", false)
+        val isVideoSite = json.optBoolean("isVideoSite", false)
+        val shouldProbeYtdlp = json.optBoolean("shouldProbeYtdlp", false)
+        val initialStreams = parsePlayerStreams(json.optJSONArray("streams"))
+
+        val sessionId = NovaPlayerStore.create(
+            pageUrl = pageUrl,
+            targetUrl = targetUrl,
+            title = title,
+            userAgent = userAgent,
+            referer = referer,
+            cookies = cookies,
+            isPrivate = isPrivate,
+            isVideoSite = isVideoSite,
+            shouldProbeYtdlp = shouldProbeYtdlp,
+            initialStreams = initialStreams,
+        )
+        mainHandler.post {
+            val intent = Intent(ctx, NovaVideoPlayerActivity::class.java).apply {
+                putExtra(NovaVideoPlayerActivity.EXTRA_SESSION_ID, sessionId)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+        }
+        return JSONObject().put("ok", true).put("sessionId", sessionId)
+    }
+
+    private fun parsePlayerStreams(arr: JSONArray?): List<PlayerQualityOption> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<PlayerQualityOption>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val url = obj.optString("url").trim()
+            if (!url.startsWith("http://") && !url.startsWith("https://")) continue
+            val kindStr = obj.optString("kind", "video").lowercase()
+            val kind = when (kindStr) {
+                "hls" -> PlayerStreamKind.HLS
+                "dash" -> PlayerStreamKind.DASH
+                else -> PlayerStreamKind.DIRECT
+            }
+            val headers = mutableMapOf<String, String>()
+            val hdrObj = obj.optJSONObject("headers")
+            if (hdrObj != null) {
+                val keys = hdrObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = hdrObj.optString(k)
+                    if (v.isNotEmpty()) headers[k] = v
+                }
+            }
+            val label = obj.optString("label").ifEmpty { "Auto" }
+            val detail = obj.optString("detail")
+            val height = obj.optInt("height", 0)
+            val bitrate = obj.optLong("bitrate", 0L)
+            val isAudio = obj.optBoolean("isAudioOnly", false)
+            out.add(
+                PlayerQualityOption(
+                    id = obj.optString("id").ifEmpty { "stream:$i" },
+                    label = label,
+                    subLabel = detail,
+                    kind = kind,
+                    videoUrl = url,
+                    headers = headers,
+                    height = height,
+                    bitrateBps = bitrate,
+                    isAudioOnly = isAudio,
+                ),
+            )
+        }
+        return out
+    }
+
     private fun start(json: JSONObject): JSONObject {
         val url = json.optString("url").trim()
         if (url.isEmpty()) return error("Missing url")
-        val ctx = appContext ?: return error("Not ready")
         val audioOnly = json.optBoolean("audioOnly", false)
         val rawTitle = json.optString("title", "").trim()
         val isPrivate = json.optBoolean("private", false)
+        val formatId = json.optString("formatId").trim().ifEmpty { null }
+        val cookies = json.optString("cookies").trim().ifEmpty { null }
+        val referer = json.optString("referer").trim().ifEmpty { null }
+        val userAgent = json.optString("userAgent").trim().ifEmpty { null }
+        val id = startDownloadInternal(
+            url = url,
+            title = rawTitle,
+            audioOnly = audioOnly,
+            isPrivate = isPrivate,
+            formatId = formatId,
+            cookies = cookies,
+            referer = referer,
+            userAgent = userAgent,
+        ) ?: return error("Not ready")
+        return JSONObject().put("ok", true).put("id", id)
+    }
 
+    /**
+     * Starts a background yt-dlp download with optional format selection and browser
+     * context (cookies, referer, user-agent). Used by both the extension and the
+     * built-in video player.
+     */
+    fun startDownloadInternal(
+        url: String,
+        title: String,
+        audioOnly: Boolean = false,
+        isPrivate: Boolean = false,
+        formatId: String? = null,
+        cookies: String? = null,
+        referer: String? = null,
+        userAgent: String? = null,
+    ): String? {
+        val ctx = appContext ?: return null
         val id = UUID.randomUUID().toString()
         val storeId = STORE_ID_PREFIX + id
         val ext = if (audioOnly) "mp3" else "mp4"
-        val initialFileName = "${sanitizeBaseTitle(rawTitle)}.$ext"
+        val initialFileName = "${sanitizeBaseTitle(title)}.$ext"
         val job = DownloadJob(
             id = id,
             storeId = storeId,
             url = url,
-            displayTitle = rawTitle.ifEmpty { initialFileName },
+            displayTitle = title.ifEmpty { initialFileName },
             isPrivate = isPrivate,
             notificationId = notificationIds.incrementAndGet(),
         ).apply {
@@ -294,13 +430,62 @@ object NovaYtDlp {
         jobs[id] = job
         activeCount.incrementAndGet()
 
-        // Immediately surface the download in foreground notification + Fenix Downloads UI.
         NovaYtDlpService.startOrUpdate(ctx, "Starting download\u2026", job.displayTitle, -1)
         post(ctx, job, builder(ctx, job, "Starting download\u2026", ongoing = true).build())
         dispatchAddDownload(ctx, job)
 
-        downloadExecutor.execute { runJob(ctx, id, job, url, audioOnly) }
-        return JSONObject().put("ok", true).put("id", id)
+        downloadExecutor.execute {
+            runJob(ctx, id, job, url, audioOnly, formatId, cookies, referer, userAgent)
+        }
+        return id
+    }
+
+    /**
+     * Queues a direct HTTP file download into Fenix's standard download manager.
+     */
+    fun enqueueDirectDownload(
+        context: Context,
+        url: String,
+        filename: String,
+        contentType: String,
+        referrer: String?,
+        isPrivate: Boolean,
+    ): String {
+        val download = DownloadState(
+            url = url,
+            fileName = filename,
+            contentType = contentType.ifEmpty { mimeOf(filename) },
+            status = DownloadState.Status.INITIATED,
+            referrerUrl = referrer,
+            skipConfirmation = true,
+            private = isPrivate,
+        )
+        mainHandler.post {
+            try {
+                context.applicationContext.components.core.store.dispatch(
+                    DownloadAction.AddDownloadAction(download),
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        return download.id
+    }
+
+    /**
+     * Returns a lightweight status snapshot for an active download job by [jobId].
+     */
+    fun getJobSnapshot(jobId: String): Triple<String, Float, String>? {
+        val job = jobs[jobId] ?: return null
+        return Triple(job.state, job.progress, job.message)
+    }
+
+    /**
+     * Cancels a running download job by its [jobId].
+     */
+    fun cancelJobById(jobId: String) {
+        val job = jobs[jobId] ?: return
+        cancelJob(job)
+        appContext?.let { dispatchUpdateDownload(it, job, DownloadState.Status.CANCELLED) }
     }
 
     private fun status(json: JSONObject): JSONObject {
@@ -372,7 +557,17 @@ object NovaYtDlp {
         }
     }
 
-    private fun runJob(ctx: Context, id: String, job: DownloadJob, url: String, audioOnly: Boolean) {
+    private fun runJob(
+        ctx: Context,
+        id: String,
+        job: DownloadJob,
+        url: String,
+        audioOnly: Boolean,
+        formatId: String? = null,
+        cookies: String? = null,
+        referer: String? = null,
+        userAgent: String? = null,
+    ) {
         if (!ensureInitialized(ctx)) {
             job.state = "error"
             job.error = lastError ?: "The downloader could not initialize."
@@ -386,6 +581,7 @@ object NovaYtDlp {
         val baseDir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
         val outDir = File(File(baseDir, "nova-ytdlp"), id)
         outDir.mkdirs()
+        val cookieFile = NovaVideoExtractor.writeTempCookieFile(ctx, url, cookies)
         try {
             job.message = "Preparing\u2026"
             publishProgress(ctx, job, "Preparing\u2026")
@@ -395,11 +591,24 @@ object NovaYtDlp {
             request.addOption("--no-mtime")
             request.addOption("--newline")
             request.addOption("--restrict-filenames")
+            if (cookieFile != null) {
+                request.addOption("--cookies", cookieFile.absolutePath)
+            }
+            if (!referer.isNullOrBlank()) {
+                request.addOption("--add-headers", "Referer:$referer")
+            }
+            if (!NovaVideoExtractor.isYouTube(url) && !userAgent.isNullOrBlank()) {
+                request.addOption("--add-headers", "User-Agent:$userAgent")
+            }
             if (audioOnly) {
                 request.addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
                 request.addOption("-x")
                 request.addOption("--audio-format", "mp3")
                 request.addOption("--audio-quality", "0")
+            } else if (!formatId.isNullOrBlank() && formatId != "best") {
+                request.addOption("-f", formatId)
+                request.addOption("--merge-output-format", "mp4")
+                request.addOption("--postprocessor-args", "Merger:-movflags +faststart")
             } else {
                 request.addOption(
                     "-f",
@@ -471,6 +680,7 @@ object NovaYtDlp {
             finishNotification(ctx, job)
             dispatchUpdateDownload(ctx, job, DownloadState.Status.COMPLETED)
             cleanup(outDir)
+            cookieFile?.delete()
             onJobFinished(ctx)
             scheduleCleanup(job)
         } catch (e: Throwable) {
@@ -489,6 +699,7 @@ object NovaYtDlp {
                 NovaDebugLog.log(ctx, "Nova yt-dlp download failed: ${e.message}")
             }
             cleanup(outDir)
+            cookieFile?.delete()
             onJobFinished(ctx)
             scheduleCleanup(job)
         }

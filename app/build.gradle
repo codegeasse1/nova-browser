@@ -657,6 +657,14 @@ dependencies {
     implementation "io.github.junkfood02.youtubedl-android:library:0.18.1"
     implementation "io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1"
 
+    // Nova: Media3 ExoPlayer for the built-in full-featured video player.
+    implementation libs.androidx.media3.common
+    implementation libs.androidx.media3.datasource
+    implementation libs.androidx.media3.decoder
+    implementation libs.androidx.media3.exoplayer
+    implementation libs.androidx.media3.exoplayer.hls
+    implementation libs.androidx.media3.exoplayer.dash
+
     implementation libs.androidx.room.runtime
     ksp libs.androidx.room.compiler
 

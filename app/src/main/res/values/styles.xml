@@ -778,4 +778,11 @@
         <item name="trackTint">@color/material_switch_track_tint</item>
     </style>
 
+    <style name="Theme.NovaVideoPlayer" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode" tools:targetApi="28">shortEdges</item>
+    </style>
+
 </resources>

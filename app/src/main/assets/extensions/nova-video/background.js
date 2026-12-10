@@ -1,90 +1,347 @@
 "use strict";
 
 /*
- * Nova Video Downloader - background script.
+ * Nova Video Player & Downloader - background script.
  *
- * Observes network traffic to find media the page is loading: progressive
- * files (Content-Type video/audio or a known file extension) and streaming
- * manifests (HLS .m3u8 / DASH .mpd). The content script asks for the list,
- * renders the picker UI and asks us to resolve playlists into a quality
- * ladder / segment list.
+ * Implements Prism Download Manager's media sniffing, request header/cookie
+ * capture, HLS/DASH classification, 206 Content-Range sizing, URL deduplication,
+ * video-site rules, account-lock safety, and native yt-dlp / Built-in Player bridge.
  */
 
-const DIRECT_EXT = new Set([
-  "mp4", "m4v", "webm", "mkv", "mov", "avi", "flv", "mpg", "mpeg", "ogv",
-  "3gp", "3g2", "mp3", "m4a", "mp4a", "m4b", "aac", "wav", "ogg", "oga",
-  "opus", "flac", "weba",
+const HLS_MIMES = new Set([
+  "application/vnd.apple.mpegurl",
+  "application/x-mpegurl",
+  "audio/mpegurl",
+  "audio/x-mpegurl",
 ]);
-const AUDIO_EXT = new Set([
-  "mp3", "m4a", "mp4a", "m4b", "aac", "wav", "ogg", "oga", "opus", "flac", "weba",
+const DASH_MIMES = new Set(["application/dash+xml"]);
+const SEGMENT_MIMES = new Set(["video/mp2t", "video/iso.segment", "audio/iso.segment"]);
+const GENERIC_MIMES = new Set([
+  "",
+  "application/octet-stream",
+  "binary/octet-stream",
+  "text/plain",
+  "application/binary",
+  "application/x-www-form-urlencoded",
 ]);
-const HLS_EXT = new Set(["m3u8", "m3u"]);
-const DASH_EXT = new Set(["mpd"]);
 
-const MAX_ENTRIES_PER_TAB = 80;
+const VIDEO_EXTS = new Set(["MP4", "M4V", "WEBM", "MKV", "MOV", "FLV", "AVI", "OGV", "3GP", "WMV"]);
+const AUDIO_EXTS = new Set(["MP3", "M4A", "AAC", "OGG", "OGA", "OPUS", "FLAC", "WAV", "WMA"]);
+const SEGMENT_EXTS = new Set(["TS", "M4S", "M4F", "CMFV", "CMFA"]);
 
-/** Name of the native (Kotlin) bridge that runs the bundled yt-dlp. */
+const MIN_DIRECT_MEDIA_BYTES = 64 * 1024;
+const MAX_ENTRIES_PER_TAB = 100;
+const REQUEST_TTL_MS = 60 * 1000;
+const MAX_REQUEST_CACHE = 400;
+const PRE_EXTRACT_TTL_MS = 10 * 60 * 1000;
+
 const NATIVE_APP = "novaVideoYtdlp";
 
-/*
- * Sites whose media is not reachable as a plain file/manifest, but which the
- * bundled yt-dlp can still extract. When the page matches, a synthetic entry is
- * offered that hands the page URL to the native bridge.
- */
-const YTDLP_SITES = [
-  { host: /^(.+\.)?(youtube\.com|youtube-nocookie\.com)$/i, path: /^\/(watch|shorts\/|live\/|embed\/)/i },
-  { host: /^youtu\.be$/i, path: /^\/.+/ },
-  { host: /^(.+\.)?vimeo\.com$/i, path: /^\/(\d+|channels\/.+\/\d+)/ },
-  { host: /^(.+\.)?dailymotion\.com$/i, path: /^\/video\//i },
-  { host: /^(.+\.)?facebook\.com$/i, path: /^\/(watch|reel|videos?)\//i },
-  { host: /^fb\.watch$/i, path: /^\/.+/ },
-  { host: /^(.+\.)?instagram\.com$/i, path: /^\/(reel|reels|p|tv)\//i },
-  { host: /^(.+\.)?(twitter|x)\.com$/i, path: /\/status\//i },
-  { host: /^(.+\.)?tiktok\.com$/i, path: /^\/(@|video\/)/i },
-  { host: /^(.+\.)?reddit\.com$/i, path: /^\/r\/[^/]+\/comments\//i },
-  { host: /^(.+\.)?twitch\.tv$/i, path: /^\/(videos\/|[^/]+\/clip\/)/i },
-  { host: /^(.+\.)?soundcloud\.com$/i, path: /^\/[^/]+\/[^/]+/i },
-  { host: /^(.+\.)?bilibili\.com$/i, path: /^\/video\//i },
+/* Prism's supported video sites (26+ platforms handled via yt-dlp). */
+const VIDEO_SITES = [
+  "youtube.com",
+  "youtu.be",
+  "youtube-nocookie.com",
+  "vimeo.com",
+  "twitch.tv",
+  "x.com",
+  "twitter.com",
+  "instagram.com",
+  "tiktok.com",
+  "facebook.com",
+  "fb.watch",
+  "reddit.com",
+  "dailymotion.com",
+  "soundcloud.com",
+  "bilibili.com",
+  "rumble.com",
+  "streamable.com",
+  "bandcamp.com",
+  "ted.com",
+  "nicovideo.jp",
+  "odysee.com",
+  "vk.com",
+  "vk.ru",
+  "vkvideo.ru",
+  "ok.ru",
+  "linkedin.com",
 ];
 
-function isYtdlpPage(url) {
+/*
+ * Sites that lock accounts if a background probe hits them with session cookies
+ * (Prism GHSA-45cq). Never send cookies for passive pre-extraction on these sites.
+ */
+const ACCOUNT_LOCK_SITES = [
+  "instagram.com",
+  "threads.com",
+  "threads.net",
+  "facebook.com",
+  "fb.watch",
+  "linkedin.com",
+  "hotstar.com",
+  "jiocinema.com",
+  "netflix.com",
+  "primevideo.com",
+];
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch (e) {
+    return "";
+  }
+}
+
+function hostMatchesList(url, list) {
+  const host = hostOf(url);
+  if (!host) return false;
+  return list.some(function (domain) {
+    return host === domain || host.endsWith("." + domain);
+  });
+}
+
+function locksAccount(url) {
+  return !!url && hostMatchesList(url, ACCOUNT_LOCK_SITES);
+}
+
+function isVideoSite(url) {
   if (!url) return false;
+  return hostMatchesList(url, VIDEO_SITES);
+}
+
+function siteLabel(url) {
+  const h = hostOf(url).replace(/^(www|m|mobile)\./, "");
+  if (!h) return "Video";
+  if (h.endsWith("youtube.com") || h === "youtu.be" || h.endsWith("youtube-nocookie.com")) return "YouTube";
+  if (h.endsWith("vimeo.com")) return "Vimeo";
+  if (h.endsWith("dailymotion.com")) return "Dailymotion";
+  if (h.endsWith("facebook.com") || h === "fb.watch") return "Facebook";
+  if (h.endsWith("instagram.com")) return "Instagram";
+  if (h === "x.com" || h.endsWith("twitter.com")) return "X";
+  if (h.endsWith("tiktok.com")) return "TikTok";
+  if (h.endsWith("reddit.com")) return "Reddit";
+  if (h.endsWith("twitch.tv")) return "Twitch";
+  if (h.endsWith("soundcloud.com")) return "SoundCloud";
+  if (h.endsWith("bilibili.com")) return "Bilibili";
+  if (h.endsWith("linkedin.com")) return "LinkedIn";
+  if (h.endsWith("rumble.com")) return "Rumble";
+  if (h.endsWith("vk.com") || h.endsWith("vk.ru") || h.endsWith("vkvideo.ru")) return "VK";
+  return h;
+}
+
+/* ------------------------------------------------------------------ */
+/* Prism Request Header & Cookie Tracking                              */
+/* ------------------------------------------------------------------ */
+
+const reqById = new Map();
+const reqByUrl = new Map();
+
+function rememberReq(info) {
+  reqByUrl.delete(info.url);
+  reqByUrl.set(info.url, info);
+  if (reqByUrl.size > MAX_REQUEST_CACHE) {
+    const cutoff = Date.now() - REQUEST_TTL_MS;
+    for (const [k, v] of reqByUrl) {
+      if (reqByUrl.size <= MAX_REQUEST_CACHE * 0.75 && v.ts >= cutoff) break;
+      reqByUrl.delete(k);
+    }
+  }
+}
+
+function headerValue(headers, name) {
+  if (!headers) return null;
+  const lc = name.toLowerCase();
+  for (const h of headers) {
+    if (h.name && h.name.toLowerCase() === lc) return h.value || null;
+  }
+  return null;
+}
+
+const SNIFF_TYPES = ["main_frame", "sub_frame", "media", "xmlhttprequest", "other", "object"];
+
+if (browser.webRequest && browser.webRequest.onSendHeaders) {
+  browser.webRequest.onSendHeaders.addListener(
+    function (details) {
+      const prev = reqById.get(details.requestId);
+      const info = {
+        requestId: details.requestId,
+        url: details.url,
+        originalUrl: prev ? prev.originalUrl || prev.url : undefined,
+        tabId: details.tabId,
+        referer: headerValue(details.requestHeaders, "referer"),
+        origin: headerValue(details.requestHeaders, "origin"),
+        cookie: headerValue(details.requestHeaders, "cookie"),
+        ts: Date.now(),
+      };
+      reqById.set(details.requestId, info);
+      rememberReq(info);
+    },
+    { urls: ["<all_urls>"], types: SNIFF_TYPES },
+    ["requestHeaders"]
+  );
+
+  const cleanupReq = function (d) {
+    setTimeout(function () {
+      reqById.delete(d.requestId);
+    }, 5000);
+  };
+  browser.webRequest.onCompleted.addListener(cleanupReq, { urls: ["<all_urls>"], types: SNIFF_TYPES });
+  browser.webRequest.onErrorOccurred.addListener(cleanupReq, { urls: ["<all_urls>"], types: SNIFF_TYPES });
+}
+
+function parseCookiePairs(header) {
+  if (!header) return [];
+  return header
+    .split(";")
+    .map(function (p) { return p.trim(); })
+    .filter(Boolean)
+    .map(function (p) {
+      const eq = p.indexOf("=");
+      return eq < 0 ? ["", p] : [p.slice(0, eq).trim(), p.slice(eq + 1).trim()];
+    });
+}
+
+function mergeCookieHeaders(sent, store) {
+  const out = parseCookiePairs(sent);
+  const names = new Set(out.map(function (p) { return p[0]; }));
+  for (const [n, v] of parseCookiePairs(store)) {
+    if (!names.has(n)) {
+      out.push([n, v]);
+      names.add(n);
+    }
+  }
+  return out.map(function (p) { return p[0] ? p[0] + "=" + p[1] : p[1]; }).join("; ");
+}
+
+async function cookieHeaderFor(url, incognito, passive) {
+  if (!url || !/^https?:/i.test(url)) return "";
+  if (passive && locksAccount(url)) return "";
+  const recent = reqByUrl.get(url);
+  const sent = recent && Date.now() - recent.ts <= REQUEST_TTL_MS ? recent.cookie : undefined;
+  let fromStore = "";
+  if (browser.cookies && typeof browser.cookies.getAll === "function") {
+    try {
+      let storeId;
+      if (incognito && typeof browser.cookies.getAllCookieStores === "function") {
+        const stores = await browser.cookies.getAllCookieStores();
+        const priv = stores.find(function (s) { return s.incognito || s.id === "firefox-private" || s.id === "1"; });
+        if (priv) storeId = priv.id;
+      }
+      const details = storeId ? { url: url, storeId: storeId } : { url: url };
+      const stored = await browser.cookies.getAll(details);
+      stored.sort(function (a, b) {
+        return ((b.path && b.path.length) || 0) - ((a.path && a.path.length) || 0);
+      });
+      fromStore = stored.map(function (c) {
+        return c.name ? c.name + "=" + c.value : c.value;
+      }).join("; ");
+    } catch (e) {
+      /* ignore cookie read errors */
+    }
+  }
+  return mergeCookieHeaders(sent, fromStore);
+}
+
+/* ------------------------------------------------------------------ */
+/* Prism Media Classification & Sniffing                               */
+/* ------------------------------------------------------------------ */
+
+function fileExtension(url) {
   try {
     const u = new URL(url);
-    const host = u.hostname.toLowerCase();
-    for (const site of YTDLP_SITES) {
-      if (site.host.test(host) && site.path.test(u.pathname)) return true;
-    }
-    return false;
+    const last = u.pathname.split("/").filter(Boolean).pop() || "";
+    const dot = last.lastIndexOf(".");
+    if (dot <= 0 || dot === last.length - 1) return "";
+    const ext = last.slice(dot + 1);
+    return /^[a-z0-9]{1,10}$/i.test(ext) ? ext.toUpperCase() : "";
   } catch (e) {
-    return false;
+    return "";
   }
 }
 
-function ytdlpLabel(url) {
+function isIgnoredMediaUrl(url) {
   try {
-    const host = new URL(url).hostname.replace(/^www\./, "").toLowerCase();
-    if (host.endsWith("youtube.com") || host === "youtu.be" || host.endsWith("youtube-nocookie.com")) return "YouTube";
-    if (host.endsWith("vimeo.com")) return "Vimeo";
-    if (host.endsWith("dailymotion.com")) return "Dailymotion";
-    if (host.endsWith("facebook.com") || host === "fb.watch") return "Facebook";
-    if (host.endsWith("instagram.com")) return "Instagram";
-    if (host === "x.com" || host.endsWith("twitter.com")) return "X";
-    if (host.endsWith("tiktok.com")) return "TikTok";
-    if (host.endsWith("reddit.com")) return "Reddit";
-    if (host.endsWith("twitch.tv")) return "Twitch";
-    if (host.endsWith("soundcloud.com")) return "SoundCloud";
-    if (host.endsWith("bilibili.com")) return "Bilibili";
-    return "Site";
+    const u = new URL(url);
+    return u.hostname.endsWith("googlevideo.com") || u.protocol === "blob:" || u.protocol === "data:";
   } catch (e) {
-    return "Site";
+    return true;
   }
 }
 
-/** tabId -> Map(url -> entry) */
+function classifyMedia(url, contentType, resourceType) {
+  const mime = (contentType || "").split(";")[0].trim().toLowerCase();
+  const ext = fileExtension(url);
+  if (HLS_MIMES.has(mime) || ((ext === "M3U8" || ext === "M3U") && (GENERIC_MIMES.has(mime) || mime.includes("mpegurl")))) {
+    return "hls";
+  }
+  if (DASH_MIMES.has(mime) || (ext === "MPD" && (GENERIC_MIMES.has(mime) || mime.endsWith("xml")))) {
+    return "dash";
+  }
+  if (SEGMENT_MIMES.has(mime) || SEGMENT_EXTS.has(ext)) {
+    if (mime.startsWith("text/html") || mime.startsWith("image/")) return null;
+    return "segment";
+  }
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  if (GENERIC_MIMES.has(mime) || (resourceType === "media" && !mime.startsWith("text/"))) {
+    if (VIDEO_EXTS.has(ext)) return "video";
+    if (AUDIO_EXTS.has(ext)) return "audio";
+  }
+  return null;
+}
+
+function mediaKey(url) {
+  try {
+    const u = new URL(url);
+    u.hash = "";
+    ["range", "bytes", "rn", "rbuf", "bytestart", "byteend", "_"].forEach(function (p) {
+      u.searchParams.delete(p);
+    });
+    return u.toString();
+  } catch (e) {
+    return url;
+  }
+}
+
+function totalSize(status, contentLength, contentRange) {
+  if (status === 206 && contentRange) {
+    const m = /\/(\d+)\s*$/.exec(contentRange);
+    if (m) return Number(m[1]);
+  }
+  if (contentLength && /^\d+$/.test(contentLength.trim())) {
+    const n = Number(contentLength);
+    return n > 0 ? n : null;
+  }
+  return null;
+}
+
+function qualityFromUrl(url) {
+  let s = url;
+  try {
+    s = decodeURIComponent(url);
+  } catch (e) {
+    /* keep raw */
+  }
+  const m = /(?:^|[^0-9])(2160|1440|1080|720|540|480|360|240|144)p?(?:[^0-9]|$)/i.exec(s) ||
+    /(?:^|[^0-9a-z])([1-9][0-9]{2,3})p(?:[^0-9a-z]|$)/i.exec(s);
+  if (m) return m[1] + "p";
+  if (/(?:^|[^a-z])(4k|uhd)(?:[^a-z]|$)/i.test(s)) return "2160p";
+  return "";
+}
+
+function qualityHeight(label) {
+  const m = /^(\d+)p/i.exec(label || "");
+  return m ? parseInt(m[1], 10) || 0 : 0;
+}
+
+/** tabId -> Map(mediaKey -> entry) */
 const tabMedia = new Map();
-/** tabId -> Map(frameUrl -> { title, elements: [...] }) */
+/** tabId -> Map(frameKey -> { pageUrl, title, elements }) */
 const tabElements = new Map();
+/** tabId -> last main URL (without #hash) */
+const tabPages = new Map();
+/** url -> timestamp of recent preExtract */
+const preExtracted = new Map();
 
 function getTabMap(tabId) {
   let map = tabMedia.get(tabId);
@@ -109,118 +366,125 @@ function clearTab(tabId) {
   tabElements.delete(tabId);
 }
 
-function pathExt(url) {
-  let path = url.split("#")[0].split("?")[0];
-  const dot = path.lastIndexOf(".");
-  if (dot < 0) return "";
-  return path.slice(dot + 1).toLowerCase();
-}
+const KIND_RANK = { ytdlp: 6, hls: 5, dash: 4, video: 3, audio: 2, segment: 1 };
 
-function kindFromUrl(url) {
-  const ext = pathExt(url);
-  if (!ext) return null;
-  if (HLS_EXT.has(ext)) return "hls";
-  if (DASH_EXT.has(ext)) return "dash";
-  if (DIRECT_EXT.has(ext)) return AUDIO_EXT.has(ext) ? "audio" : "video";
-  return null;
-}
-
-function kindFromContentType(ct) {
-  if (!ct) return null;
-  const lc = ct.toLowerCase();
-  if (lc.includes("mpegurl")) return "hls";
-  if (lc.includes("dash+xml")) return "dash";
-  if (lc.startsWith("video/")) return "video";
-  if (lc.startsWith("audio/")) return "audio";
-  return null;
-}
-
-const KIND_RANK = { ytdlp: 6, hls: 4, dash: 4, video: 3, audio: 2 };
-
-function addEntry(tabId, patch) {
-  if (!patch || !patch.url) return;
+function addSniffedEntry(tabId, item) {
+  if (!item || !item.url) return;
   const map = getTabMap(tabId);
-  const existing = map.get(patch.url);
-  if (existing) {
-    if (patch.kind && KIND_RANK[patch.kind] > KIND_RANK[existing.kind]) {
-      existing.kind = patch.kind;
+  let hasManifest = false;
+  for (const existing of map.values()) {
+    if (existing.kind === "hls" || existing.kind === "dash") {
+      hasManifest = true;
+      break;
     }
-    if (patch.contentType) existing.contentType = patch.contentType;
-    if (patch.contentLength) existing.contentLength = patch.contentLength;
-    existing.ts = Date.now();
+  }
+  if (item.kind === "segment" && hasManifest) return;
+  if (item.kind !== "hls" && item.kind !== "dash" && item.contentLength && item.contentLength < MIN_DIRECT_MEDIA_BYTES) {
     return;
   }
-  map.set(patch.url, {
-    url: patch.url,
-    kind: patch.kind,
-    contentType: patch.contentType || null,
-    contentLength: patch.contentLength || null,
-    ts: Date.now(),
-  });
+
+  const key = mediaKey(item.url);
+  const prev = map.get(key);
+  if (prev) {
+    if (KIND_RANK[item.kind] > KIND_RANK[prev.kind]) prev.kind = item.kind;
+    if (item.contentType) prev.contentType = item.contentType;
+    if ((item.contentLength || 0) > (prev.contentLength || 0)) prev.contentLength = item.contentLength;
+    if (item.headers && Object.keys(item.headers).length) prev.headers = Object.assign({}, prev.headers || {}, item.headers);
+    if (item.quality && !prev.quality) prev.quality = item.quality;
+    prev.ts = Date.now();
+    return;
+  }
+
+  if (item.kind === "hls" || item.kind === "dash") {
+    for (const [k, v] of map) {
+      if (v.kind === "segment") map.delete(k);
+    }
+  }
+
+  item.key = key;
+  item.ts = Date.now();
+  map.set(key, item);
   if (map.size > MAX_ENTRIES_PER_TAB) {
     let oldestKey = null;
     let oldest = Infinity;
-    for (const [key, value] of map) {
-      if (value.ts < oldest) {
-        oldest = value.ts;
-        oldestKey = key;
+    for (const [k, v] of map) {
+      if (v.ts < oldest) {
+        oldest = v.ts;
+        oldestKey = k;
       }
     }
     if (oldestKey) map.delete(oldestKey);
   }
 }
 
-function headerValue(headers, name) {
-  if (!headers) return null;
-  const lc = name.toLowerCase();
-  for (const h of headers) {
-    if (h.name && h.name.toLowerCase() === lc) return h.value || null;
-  }
-  return null;
-}
-
-const SNIFF_TYPES = ["media", "xmlhttprequest", "other", "object", "sub_frame", "main_frame"];
-
 browser.webRequest.onBeforeRequest.addListener(
   function (details) {
     if (details.tabId < 0) return;
     if (details.type === "main_frame") {
+      tabPages.set(details.tabId, details.url.split("#")[0]);
       clearTab(details.tabId);
       return;
     }
-    const kind = kindFromUrl(details.url);
-    if (!kind) return;
-    addEntry(details.tabId, { url: details.url, kind });
+    if (isIgnoredMediaUrl(details.url)) return;
+    const kind = classifyMedia(details.url, null, details.type);
+    if (!kind || kind === "segment") return;
+    addSniffedEntry(details.tabId, {
+      url: details.url,
+      kind: kind,
+      quality: qualityFromUrl(details.url),
+    });
   },
   { urls: ["<all_urls>"], types: SNIFF_TYPES }
 );
 
 browser.webRequest.onHeadersReceived.addListener(
   function (details) {
-    if (details.tabId < 0) return;
+    if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) return;
+    if (isIgnoredMediaUrl(details.url)) return;
     const contentType = headerValue(details.responseHeaders, "content-type");
-    const rawLength = headerValue(details.responseHeaders, "content-length");
-    const contentLength = rawLength ? parseInt(rawLength, 10) : 0;
-    let kind = kindFromContentType(contentType);
-    if (!kind) kind = kindFromUrl(details.url);
+    const kind = classifyMedia(details.url, contentType, details.type);
     if (!kind) return;
-    addEntry(details.tabId, {
+    const size = totalSize(
+      details.statusCode,
+      headerValue(details.responseHeaders, "content-length"),
+      headerValue(details.responseHeaders, "content-range")
+    );
+    const req = reqById.get(details.requestId);
+    const headers = {};
+    if (req && req.referer) headers.Referer = req.referer;
+    if (req && req.origin) headers.Origin = req.origin;
+    addSniffedEntry(details.tabId, {
       url: details.url,
-      kind,
-      contentType: contentType || null,
-      contentLength: contentLength > 0 ? contentLength : null,
+      kind: kind,
+      contentType: contentType ? contentType.split(";")[0].trim() : null,
+      contentLength: size,
+      quality: qualityFromUrl(details.url),
+      headers: Object.keys(headers).length ? headers : null,
+      frameUrl: details.documentUrl || details.originUrl || (req && req.referer) || null,
     });
   },
   { urls: ["<all_urls>"], types: SNIFF_TYPES },
   ["responseHeaders"]
 );
 
+if (browser.tabs && browser.tabs.onUpdated) {
+  browser.tabs.onUpdated.addListener(function (tabId, changeInfo) {
+    if (changeInfo.url) {
+      const next = changeInfo.url.split("#")[0];
+      const prev = tabPages.get(tabId);
+      tabPages.set(tabId, next);
+      if (prev && prev !== next) clearTab(tabId);
+    }
+  });
+}
+
 browser.tabs.onRemoved.addListener(function (tabId) {
   clearTab(tabId);
+  tabPages.delete(tabId);
 });
 
 /* ------------------------------------------------------------------ */
-/* URL helpers                                                         */
+/* HLS & DASH Playlist Parsing                                         */
 /* ------------------------------------------------------------------ */
 
 function absUrl(uri, base) {
@@ -245,15 +509,16 @@ function parseAttrs(str) {
   return out;
 }
 
-/* ------------------------------------------------------------------ */
-/* HLS                                                                 */
-/* ------------------------------------------------------------------ */
-
 function hlsVariantName(attrs) {
   if (attrs.RESOLUTION) {
     const parts = attrs.RESOLUTION.toLowerCase().split("x");
-    if (parts.length === 2 && parseInt(parts[1], 10) >= 720) return parts[1] + "p HD";
-    if (parts.length === 2) return parts[1] + "p";
+    if (parts.length === 2) {
+      const w = parseInt(parts[0], 10) || 0;
+      const h = parseInt(parts[1], 10) || 0;
+      const shortSide = w && h ? Math.min(w, h) : h;
+      if (shortSide >= 720) return shortSide + "p HD";
+      if (shortSide > 0) return shortSide + "p";
+    }
   }
   if (attrs.NAME) return attrs.NAME;
   if (attrs.BANDWIDTH) return Math.round(parseInt(attrs.BANDWIDTH, 10) / 1000) + " kbps";
@@ -278,18 +543,21 @@ function parseHlsMaster(text, base) {
     if (!uri) continue;
     let height = 0;
     if (attrs.RESOLUTION && attrs.RESOLUTION.indexOf("x") > -1) {
-      height = parseInt(attrs.RESOLUTION.split("x")[1], 10) || 0;
+      const p = attrs.RESOLUTION.toLowerCase().split("x");
+      const w = parseInt(p[0], 10) || 0;
+      const h = parseInt(p[1], 10) || 0;
+      height = w && h ? Math.min(w, h) : h;
     }
     variants.push({
       url: absUrl(uri, base),
       bandwidth: parseInt(attrs.BANDWIDTH, 10) || 0,
       resolution: attrs.RESOLUTION || "",
-      height,
+      height: height,
       name: hlsVariantName(attrs),
     });
   }
   variants.sort(function (a, b) {
-    return b.bandwidth - a.bandwidth || b.height - a.height;
+    return b.height - a.height || b.bandwidth - a.bandwidth;
   });
   return variants;
 }
@@ -334,9 +602,7 @@ function resolveHls(url) {
         const base = res.url || url;
         if (/#EXT-X-STREAM-INF:/.test(text)) {
           const variants = parseHlsMaster(text, base);
-          if (variants.length) {
-            return { ok: true, type: "master", variants };
-          }
+          if (variants.length) return { ok: true, type: "master", variants };
         }
         const media = parseHlsMedia(text, base);
         if (!media.segments.length) throw new Error("No segments found in playlist");
@@ -354,10 +620,6 @@ function resolveHls(url) {
       return { ok: false, error: String((e && e.message) || e) };
     });
 }
-
-/* ------------------------------------------------------------------ */
-/* DASH                                                                */
-/* ------------------------------------------------------------------ */
 
 function mimeToType(mime) {
   if (!mime) return "";
@@ -395,17 +657,13 @@ function fillTemplate(tpl, values) {
 
 function dashSegmentsFromTemplate(template, base, values, totalDuration, timescale) {
   const out = [];
-  const media = template.getAttribute("media") || template.getAttribute("initialization");
-  let initUrl = template.getAttribute("initialization");
-  if (initUrl) {
-    out.push(absUrl(fillTemplate(initUrl, values), base));
-  }
+  const initUrl = template.getAttribute("initialization");
+  if (initUrl) out.push(absUrl(fillTemplate(initUrl, values), base));
   const mediaTpl = template.getAttribute("media");
   if (!mediaTpl) return { segments: out, hasInit: !!initUrl };
 
   const timeline = childByName(template, "SegmentTimeline");
   if (timeline) {
-    const scale = parseInt(template.getAttribute("timescale") || timescale || "1", 10) || 1;
     let time = 0;
     const ss = timeline.children || [];
     for (let i = 0; i < ss.length; i++) {
@@ -449,21 +707,26 @@ function dashSegmentsFromList(list, base, values) {
   return { segments: out, hasInit: out.length > 0 };
 }
 
+function parseDuration(value) {
+  if (!value) return 0;
+  const m = /^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?$/.exec(value);
+  if (!m) return 0;
+  return (parseInt(m[1] || "0", 10) * 86400) +
+    (parseInt(m[2] || "0", 10) * 3600) +
+    (parseInt(m[3] || "0", 10) * 60) +
+    parseFloat(m[4] || "0");
+}
+
 function parseDashMpd(text, url) {
   const doc = new DOMParser().parseFromString(text, "application/xml");
-  if (doc.getElementsByTagName("parsererror").length) {
-    return { ok: false, error: "Invalid MPD document" };
-  }
+  if (doc.getElementsByTagName("parsererror").length) return { ok: false, error: "Invalid MPD document" };
   const mpd = doc.documentElement;
   if (!mpd || mpd.localName !== "MPD") return { ok: false, error: "Not an MPD document" };
 
   const totalDuration = parseDuration(mpd.getAttribute("mediaPresentationDuration"));
   const reps = [];
-
   const mpdBaseEl = childByName(mpd, "BaseURL");
-  let rootBase = url;
-  if (mpdBaseEl) rootBase = absUrl(textOf(mpdBaseEl), url);
-
+  const rootBase = mpdBaseEl ? absUrl(textOf(mpdBaseEl), url) : url;
   const periods = doc.getElementsByTagName("Period");
   const period = periods.length ? periods[0] : null;
   const periodBaseEl = period ? childByName(period, "BaseURL") : null;
@@ -478,16 +741,10 @@ function parseDashMpd(text, url) {
     const asBase = asBaseEl ? absUrl(textOf(asBaseEl), periodBase) : periodBase;
     const asTemplate = childByName(as, "SegmentTemplate");
     const asList = childByName(as, "SegmentList");
-
     const list = [];
     for (let i = 0; i < as.children.length; i++) {
       if (as.children[i].localName === "Representation") list.push(as.children[i]);
     }
-    if (!list.length) {
-      const all = as.getElementsByTagName("Representation");
-      for (let i = 0; i < all.length; i++) list.push(all[i]);
-    }
-
     for (const rep of list) {
       const mime = rep.getAttribute("mimeType") || asMime;
       const type = rep.getAttribute("contentType") || asType || mimeToType(mime);
@@ -500,64 +757,32 @@ function parseDashMpd(text, url) {
       const template = childByName(rep, "SegmentTemplate") || asTemplate;
       const segList = childByName(rep, "SegmentList") || asList;
       const timescale = (template && template.getAttribute("timescale")) || (asTemplate && asTemplate.getAttribute("timescale")) || "1";
-
       let result = null;
-      if (template) {
-        result = dashSegmentsFromTemplate(template, repBase, values, totalDuration, timescale);
-      } else if (segList) {
-        result = dashSegmentsFromList(segList, repBase, values);
-      }
+      if (template) result = dashSegmentsFromTemplate(template, repBase, values, totalDuration, timescale);
+      else if (segList) result = dashSegmentsFromList(segList, repBase, values);
+      const baseMeta = {
+        id: values.representationId || "",
+        type: type || "video",
+        mime: mime || "",
+        codecs: rep.getAttribute("codecs") || as.getAttribute("codecs") || "",
+        bandwidth: values.bandwidth,
+        width: parseInt(rep.getAttribute("width") || as.getAttribute("width") || "0", 10) || 0,
+        height: parseInt(rep.getAttribute("height") || as.getAttribute("height") || "0", 10) || 0,
+      };
       if (result && result.segments && result.segments.length) {
-        reps.push({
-          id: values.representationId || "",
-          type: type || "video",
-          mime: mime || "",
-          codecs: rep.getAttribute("codecs") || as.getAttribute("codecs") || "",
-          bandwidth: values.bandwidth,
-          width: parseInt(rep.getAttribute("width") || as.getAttribute("width") || "0", 10) || 0,
-          height: parseInt(rep.getAttribute("height") || as.getAttribute("height") || "0", 10) || 0,
-          segments: result.segments,
-          hasInit: !!result.hasInit,
-          incomplete: !!result.incomplete,
-          single: false,
-        });
+        reps.push(Object.assign(baseMeta, { segments: result.segments, hasInit: !!result.hasInit, incomplete: !!result.incomplete, single: false }));
       } else {
-        reps.push({
-          id: values.representationId || "",
-          type: type || "video",
-          mime: mime || "",
-          codecs: rep.getAttribute("codecs") || as.getAttribute("codecs") || "",
-          bandwidth: values.bandwidth,
-          width: parseInt(rep.getAttribute("width") || as.getAttribute("width") || "0", 10) || 0,
-          height: parseInt(rep.getAttribute("height") || as.getAttribute("height") || "0", 10) || 0,
-          segments: [repBase],
-          hasInit: false,
-          incomplete: false,
-          single: true,
-        });
+        reps.push(Object.assign(baseMeta, { segments: [repBase], hasInit: false, incomplete: false, single: true }));
       }
     }
   }
-
   if (!reps.length) return { ok: false, error: "No downloadable representations found" };
   reps.sort(function (a, b) {
     const rank = { video: 2, audio: 1 };
-    const t = (rank[b.type] || 0) - (rank[a.type] || 0);
-    return t || b.bandwidth - a.bandwidth;
+    return (rank[b.type] || 0) - (rank[a.type] || 0) || b.bandwidth - a.bandwidth;
   });
   return { ok: true, reps };
 }
-
-function parseDuration(value) {
-  if (!value) return 0;
-  const m = /^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?$/.exec(value);
-  if (!m) return 0;
-  return (parseInt(m[1] || "0", 10) * 86400) + (parseInt(m[2] || "0", 10) * 3600) + (parseInt(m[3] || "0", 10) * 60) + (parseFloat(m[4] || "0"));
-}
-
-/* ------------------------------------------------------------------ */
-/* Binary fetch (fallback when a content-script fetch is blocked)      */
-/* ------------------------------------------------------------------ */
 
 function bytesToBase64(bytes) {
   let binary = "";
@@ -582,38 +807,89 @@ function fetchBinary(url) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Messaging                                                           */
+/* Native Bridge & Player Stream Resolution                            */
 /* ------------------------------------------------------------------ */
 
-function tabIdOf(sender) {
-  return sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+function normaliseNative(res) {
+  if (typeof res === "string") {
+    try {
+      return JSON.parse(res);
+    } catch (e) {
+      return { ok: false, error: res || "bad response" };
+    }
+  }
+  return res || { ok: false, error: "no response" };
 }
+
+function nativeWithTimeout(payload, ms) {
+  return new Promise(function (resolve) {
+    let settled = false;
+    const timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: false, timeout: true, error: "The downloader took too long to respond." });
+    }, ms);
+    if (!browser.runtime || typeof browser.runtime.sendNativeMessage !== "function") {
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, error: "No native bridge" });
+      return;
+    }
+    browser.runtime.sendNativeMessage(NATIVE_APP, payload).then(function (res) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(normaliseNative(res));
+    }).catch(function (e) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, error: String((e && e.message) || e) });
+    });
+  });
+}
+
+let nativeWarm = false;
+async function warmNativeBridge(attempt) {
+  if (nativeWarm) return;
+  const res = await nativeWithTimeout({ action: "ping", url: "", audioOnly: false }, 8000);
+  if (res && res.ok) {
+    nativeWarm = true;
+    return;
+  }
+  if (attempt < 30) {
+    setTimeout(function () { warmNativeBridge(attempt + 1); }, 2000);
+  }
+}
+warmNativeBridge(0);
 
 function collectEntries(tabId, pageUrl, pageTitle) {
   const out = [];
-  if (isYtdlpPage(pageUrl)) {
+  if (isVideoSite(pageUrl)) {
     out.push({
       url: pageUrl,
       kind: "ytdlp",
       ytdlp: true,
-      site: ytdlpLabel(pageUrl),
-      title: pageTitle || ytdlpLabel(pageUrl),
+      site: siteLabel(pageUrl),
+      title: pageTitle || siteLabel(pageUrl),
       contentLength: 0,
     });
   }
   const map = tabMedia.get(tabId);
   if (map) {
-    for (const entry of map.values()) out.push(entry);
+    for (const entry of map.values()) {
+      if (entry.kind !== "segment") out.push(entry);
+    }
   }
   const elements = tabElements.get(tabId);
   if (elements) {
     for (const report of elements.values()) {
       for (const el of report.elements) {
         if (out.some(function (e) { return e.url === el.url; })) continue;
-        const kind = el.tag === "audio" || kindFromUrl(el.url) === "audio" ? "audio" : "video";
+        const kind = el.tag === "audio" || classifyMedia(el.url, null, "media") === "audio" ? "audio" : "video";
         out.push({
           url: el.url,
-          kind: kindFromUrl(el.url) || kind,
+          kind: classifyMedia(el.url, null, "media") || kind,
           fromElement: true,
           width: el.width || 0,
           height: el.height || 0,
@@ -632,11 +908,88 @@ function collectEntries(tabId, pageUrl, pageTitle) {
   return out;
 }
 
-/*
- * Native jobs are the only thing here that outlives the tab/panel: the bridge
- * keeps downloading after the picker is closed. Remember which URL each job id
- * belongs to so a fresh page load can re-attach to a download in progress.
- */
+function buildPlayerStreams(tabId, msg) {
+  const sniffed = tabMedia.get(tabId);
+  const byKey = new Map();
+  if (sniffed) {
+    for (const item of sniffed.values()) {
+      if (item.kind !== "segment") byKey.set(item.key || mediaKey(item.url), item);
+    }
+  }
+
+  const out = [];
+  const seenUrls = new Set();
+  const pushStream = function (item, priority) {
+    if (!item || !item.url || seenUrls.has(item.url)) return;
+    if (isIgnoredMediaUrl(item.url)) return;
+    seenUrls.add(item.url);
+    const kind = item.kind || classifyMedia(item.url, item.contentType, "media") || "video";
+    const quality = item.quality || qualityFromUrl(item.url);
+    const label = quality || (kind === "hls" ? "Auto (HLS)" : kind === "dash" ? "Auto (DASH)" : kind === "audio" ? "Audio" : "Direct Video");
+    const detail = [
+      kind === "hls" ? "HLS" : kind === "dash" ? "DASH" : "MP4",
+      item.contentLength ? Math.round(item.contentLength / (1024 * 1024)) + " MB" : "",
+    ].filter(Boolean).join(" · ");
+    out.push({
+      id: "s:" + out.length,
+      label: label,
+      detail: detail,
+      kind: kind,
+      url: item.url,
+      headers: item.headers || (msg.pageUrl ? { Referer: msg.pageUrl } : {}),
+      height: qualityHeight(quality),
+      isAudioOnly: kind === "audio",
+      _priority: priority,
+    });
+  };
+
+  // 1. Element's own sources first (Prism elementMedia priority).
+  const elSources = Array.isArray(msg.elementSources) ? msg.elementSources : [];
+  for (const s of elSources) {
+    if (!s || !s.url) continue;
+    const hit = byKey.get(mediaKey(s.url));
+    if (hit) {
+      pushStream(hit, 100);
+    } else {
+      pushStream({
+        url: s.url,
+        kind: classifyMedia(s.url, s.type, "media") || "video",
+        contentType: s.type || null,
+        quality: qualityFromUrl(s.url),
+        headers: msg.pageUrl ? { Referer: msg.pageUrl } : null,
+      }, 90);
+    }
+  }
+
+  // 2. Meta sources (og:video / twitter:player:stream / JSON-LD).
+  const metaSources = Array.isArray(msg.metaSources) ? msg.metaSources : [];
+  for (const mUrl of metaSources) {
+    if (!mUrl) continue;
+    pushStream({
+      url: mUrl,
+      kind: classifyMedia(mUrl, null, "media") || "video",
+      quality: qualityFromUrl(mUrl),
+      headers: msg.pageUrl ? { Referer: msg.pageUrl } : null,
+    }, 70);
+  }
+
+  // 3. Sniffed streams on this tab (manifests before progressive files).
+  if (sniffed) {
+    const rest = Array.from(sniffed.values()).filter(function (m) { return m.kind !== "segment"; });
+    rest.sort(function (a, b) {
+      return (KIND_RANK[b.kind] || 0) - (KIND_RANK[a.kind] || 0) ||
+        qualityHeight(b.quality) - qualityHeight(a.quality) ||
+        (b.contentLength || 0) - (a.contentLength || 0);
+    });
+    for (const item of rest) pushStream(item, 50);
+  }
+
+  out.sort(function (a, b) {
+    return b._priority - a._priority || b.height - a.height;
+  });
+  return out;
+}
+
 const ytdlpJobs = new Map();
 const YTDLP_JOB_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -647,64 +1000,22 @@ function pruneYtdlpJobs() {
   });
 }
 
-/* GeckoView may hand the reply back as an object or as a JSON string. */
-function normaliseNative(res) {
-  if (typeof res === "string") {
-    try {
-      return JSON.parse(res);
-    } catch (e) {
-      return { ok: false, error: res || "bad response" };
-    }
-  }
-  return res || { ok: false, error: "no response" };
-}
-
-/*
- * A native message can hang forever when the Kotlin bridge has not finished
- * registering its handler yet (GeckoView queues messages for a name with no
- * delegate). Race it against a timeout so callers always get an answer.
- */
-function nativeWithTimeout(payload, ms) {
-  return new Promise(function (resolve) {
-    let settled = false;
-    const timer = setTimeout(function () {
-      if (settled) return;
-      settled = true;
-      resolve({ ok: false, timeout: true, error: "The downloader took too long to respond." });
-    }, ms);
-    browser.runtime.sendNativeMessage(NATIVE_APP, payload).then(function (res) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(normaliseNative(res));
-    }).catch(function (e) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ ok: false, error: String((e && e.message) || e) });
-    });
-  });
-}
-
 async function callNativeYtdlp(message, tabId, sender) {
   const action = message.action || "start";
+  const incognito = !!(sender && sender.tab && sender.tab.incognito);
+  const cookies = action === "start" && message.url ? await cookieHeaderFor(message.url, incognito, false) : "";
   const payload = {
     action: action,
     url: message.url || "",
     audioOnly: !!message.audioOnly,
     title: message.title || "",
-    private: !!(sender && sender.tab && sender.tab.incognito),
+    cookies: cookies,
+    referer: (sender && sender.tab && sender.tab.url) || message.url || "",
+    userAgent: navigator.userAgent || "",
+    private: incognito,
   };
   if (message.id) payload.id = message.id;
-  if (!browser.runtime || typeof browser.runtime.sendNativeMessage !== "function") {
-    return { ok: false, error: "This build has no yt-dlp bridge." };
-  }
-  let res;
-  try {
-    res = normaliseNative(await browser.runtime.sendNativeMessage(NATIVE_APP, payload));
-  } catch (e) {
-    return { ok: false, error: String((e && e.message) || e) };
-  }
+  const res = await nativeWithTimeout(payload, 8000);
   if (res.ok && action === "start" && res.id) {
     pruneYtdlpJobs();
     ytdlpJobs.set(res.id, {
@@ -717,28 +1028,6 @@ async function callNativeYtdlp(message, tabId, sender) {
   return res;
 }
 
-/*
- * Warm the native bridge up as soon as the extension loads, so the very first
- * "Download" tap doesn't have to wait for the registration round-trip. Keeps
- * retrying quietly until the bridge answers.
- */
-let nativeWarm = false;
-async function warmNativeBridge(attempt) {
-  if (nativeWarm) return;
-  if (!browser.runtime || typeof browser.runtime.sendNativeMessage !== "function") return;
-  const res = await nativeWithTimeout({ action: "ping", url: "", audioOnly: false }, 8000);
-  if (res && res.ok) {
-    nativeWarm = true;
-    return;
-  }
-  if (attempt < 30) {
-    setTimeout(function () { warmNativeBridge(attempt + 1); }, 2000);
-  }
-}
-warmNativeBridge(0);
-
-/* Native `list` + the URL/tab we recorded for each id (native now sends `url`
- * itself, the registry is only a fallback for old builds). */
 async function listNativeYtdlp() {
   const res = await callNativeYtdlp({ action: "list" });
   if (res && res.ok && Array.isArray(res.jobs)) {
@@ -757,9 +1046,14 @@ async function listNativeYtdlp() {
   return res;
 }
 
+function tabIdOf(sender) {
+  return sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+}
+
 browser.runtime.onMessage.addListener(function (message, sender) {
   if (!message || typeof message.type !== "string") return;
   const tabId = tabIdOf(sender);
+  const incognito = !!(sender && sender.tab && sender.tab.incognito);
 
   switch (message.type) {
     case "novaVideo:get": {
@@ -769,23 +1063,59 @@ browser.runtime.onMessage.addListener(function (message, sender) {
       });
     }
     case "novaVideo:spaNavigate": {
-      if (tabId >= 0) {
-        clearTab(tabId);
-      }
+      if (tabId >= 0) clearTab(tabId);
       return Promise.resolve({ ok: true });
     }
     case "novaVideo:prefs": {
       return nativeWithTimeout({ action: "prefs" }, 6000).then(function (res) {
-        if (res && res.ok) {
-          return { ok: true, downloader: res.downloader !== false };
-        }
-        return { ok: true, downloader: true };
+        return { ok: true, downloader: !(res && res.ok && res.downloader === false) };
+      });
+    }
+    case "novaVideo:preExtract": {
+      const targetUrl = message.postUrl || message.embedUrl || message.pageUrl || "";
+      if (!targetUrl || !isVideoSite(targetUrl) || locksAccount(targetUrl)) {
+        return Promise.resolve({ ok: true, skipped: true });
+      }
+      const prevAt = preExtracted.get(targetUrl) || 0;
+      if (Date.now() - prevAt < PRE_EXTRACT_TTL_MS) {
+        return Promise.resolve({ ok: true, cached: true });
+      }
+      preExtracted.set(targetUrl, Date.now());
+      return cookieHeaderFor(targetUrl, incognito, true).then(function (cookies) {
+        return nativeWithTimeout({
+          action: "preExtract",
+          targetUrl: targetUrl,
+          pageUrl: message.pageUrl || targetUrl,
+          cookies: cookies,
+          referer: message.pageUrl || targetUrl,
+          userAgent: navigator.userAgent || "",
+        }, 6000);
+      });
+    }
+    case "novaVideo:openPlayer": {
+      const targetUrl = message.postUrl || message.embedUrl || message.pageUrl || (sender && sender.tab && sender.tab.url) || "";
+      const streams = buildPlayerStreams(tabId, message);
+      const videoSite = isVideoSite(targetUrl) || isVideoSite(message.pageUrl);
+      const hasPlayable = streams.some(function (s) { return !s.isAudioOnly; });
+      const shouldProbeYtdlp = videoSite || !hasPlayable || !!message.hasBlobOnly;
+      return cookieHeaderFor(targetUrl, incognito, false).then(function (cookies) {
+        return nativeWithTimeout({
+          action: "openPlayer",
+          pageUrl: message.pageUrl || "",
+          targetUrl: targetUrl,
+          title: message.title || (sender && sender.tab && sender.tab.title) || siteLabel(targetUrl),
+          userAgent: navigator.userAgent || "",
+          referer: message.pageUrl || (sender && sender.url) || "",
+          cookies: cookies,
+          private: incognito,
+          isVideoSite: videoSite,
+          shouldProbeYtdlp: shouldProbeYtdlp,
+          streams: streams,
+        }, 6000);
       });
     }
     case "novaVideo:ytdlp": {
-      if ((message.action || "start") === "list") {
-        return listNativeYtdlp();
-      }
+      if ((message.action || "start") === "list") return listNativeYtdlp();
       return callNativeYtdlp(message, tabId, sender);
     }
     case "novaVideo:directDownload": {
@@ -795,7 +1125,7 @@ browser.runtime.onMessage.addListener(function (message, sender) {
         filename: message.filename || "",
         contentType: message.contentType || "",
         referrer: message.referrer || "",
-        private: !!(sender && sender.tab && sender.tab.incognito),
+        private: incognito,
       }, 6000);
     }
     case "novaVideo:resolveHls": {
