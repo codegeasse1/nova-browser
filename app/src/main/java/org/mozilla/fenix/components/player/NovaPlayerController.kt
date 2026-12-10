@@ -342,7 +342,7 @@ class NovaPlayerController(
     private fun buildSubtitleChoices(): List<PlayerTrackChoice> {
         val embedded = embeddedTextRefs.map { (id, pair) ->
             val fmt = pair.first.getTrackFormat(pair.second)
-            val label = fmt.label ?: fmt.language?.let { Locale(it).displayLanguage } ?: "Embedded"
+            val label = fmt.label ?: fmt.language?.let { Locale.forLanguageTag(it).displayLanguage } ?: "Embedded"
             PlayerTrackChoice(id, label, selectedExternalSub == null && pair.first.isTrackSelected(pair.second))
         }
         val external = externalSubtitles.map { sub ->
@@ -522,7 +522,7 @@ class NovaPlayerController(
         val chosen = option ?: activeOption
         val directProgressive = !audioOnly && !session.isVideoSite &&
             chosen != null && chosen.kind == PlayerStreamKind.DIRECT && chosen.headers.isEmpty()
-        if (directProgressive && chosen != null) {
+        if (chosen != null && directProgressive) {
             val safeName = uiState.title.replace(Regex("""[\\/:*?"<>|]+"""), " ").trim().ifEmpty { "video" }
             NovaYtDlp.enqueueDirectDownload(
                 appContext,

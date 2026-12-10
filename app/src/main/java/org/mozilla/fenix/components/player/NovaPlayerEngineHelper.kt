@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -177,7 +179,7 @@ object NovaPlayerEngineHelper {
             for (i in 0 until group.length) {
                 if (!group.isTrackSupported(i)) continue
                 val fmt = group.getTrackFormat(i)
-                val label = fmt.label ?: fmt.language?.let { Locale(it).displayLanguage } ?: "Audio ${out.size + 1}"
+                val label = fmt.label ?: fmt.language?.let { Locale.forLanguageTag(it).displayLanguage } ?: "Audio ${out.size + 1}"
                 out.add(
                     PlayerTrackChoice(
                         id = "aud:${group.mediaTrackGroup.id}:$i",
@@ -200,7 +202,7 @@ object NovaPlayerEngineHelper {
             for (i in 0 until group.length) {
                 if (!group.isTrackSupported(i)) continue
                 val fmt = group.getTrackFormat(i)
-                val label = fmt.label ?: fmt.language?.let { Locale(it).displayLanguage } ?: "Subtitles ${out.size + 1}"
+                val label = fmt.label ?: fmt.language?.let { Locale.forLanguageTag(it).displayLanguage } ?: "Subtitles ${out.size + 1}"
                 out.add(
                     PlayerTrackChoice(
                         id = "txt:${group.mediaTrackGroup.id}:$i",
