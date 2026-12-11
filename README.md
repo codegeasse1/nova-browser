@@ -1,5 +1,7 @@
 # Nova Browser
 
+💬 Telegram (features & bugs): https://t.me/Codegeasse1NovaBrowserChat
+
 **Nova Browser** is a privacy-focused web browser for Android, built for people who want more control over their browsing.
 
 This repository contains the complete, self-contained source: Firefox for Android (Fenix) **153.0** with GeckoView **`153.0.20260715202819`** — the full engine and features, fully vendored so building never depends on any external source repository — plus a **Nova layer** on top:
