@@ -1,6 +1,5 @@
 # Nova Browser
 
-💬 Telegram (features & bugs): https://t.me/Codegeasse1NovaBrowserChat
 
 **Nova Browser** is a privacy-focused web browser for Android, built for people who want more control over their browsing.
 
